@@ -357,6 +357,19 @@ export const deleteAutomation = async (req: Request, res: Response, next: NextFu
   }
 };
 
+export const subscribePage = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    const workspaceId = getWorkspaceId(req);
+    const pageConnectionId = Array.isArray(req.params.pageConnectionId)
+      ? req.params.pageConnectionId[0]
+      : String(req.params.pageConnectionId || '');
+    const data = await metaService.subscribePageConnection(workspaceId, pageConnectionId);
+    return res.json({ success: true, data });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const handleDataDeletionCallback = async (req: Request, res: Response): Promise<any> => {
   try {
     const signedRequest = req.body?.signed_request || req.body?.signedRequest;

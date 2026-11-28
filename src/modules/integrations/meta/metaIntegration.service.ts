@@ -4,7 +4,20 @@ import logger from '../../../utils/logger';
 import { encryptToken, decryptToken } from '../../../utils/encryption';
 import { createLead } from '../../../services/User/leadService';
 
-const META_GRAPH_API_VERSION = process.env.META_GRAPH_API_VERSION || 'v20.0';
+export const getGraphApiVersion = (): string => {
+  const envVer = process.env.META_GRAPH_API_VERSION?.trim();
+  if (!envVer) return 'v21.0';
+  const match = envVer.match(/^v(\d+)\.\d+$/);
+  if (match) {
+    const major = parseInt(match[1], 10);
+    if (major > 22 || major < 18) {
+      return 'v21.0';
+    }
+    return envVer;
+  }
+  return 'v21.0';
+};
+
 const META_APP_ID = process.env.META_APP_ID || '';
 const META_APP_SECRET = process.env.META_APP_SECRET || '';
 const META_WEBHOOK_VERIFY_TOKEN = process.env.META_WEBHOOK_VERIFY_TOKEN || 'seeakk-meta-verify-token';
@@ -27,9 +40,67 @@ export const getMetaAuthUrl = (workspaceId: string, userId: string): string => {
 
   const scope = 'pages_show_list,pages_read_engagement,leads_retrieval,pages_manage_metadata';
 
-  return `https://www.facebook.com/${META_GRAPH_API_VERSION}/dialog/oauth?client_id=${encodeURIComponent(
+  return `https://www.facebook.com/${getGraphApiVersion()}/dialog/oauth?client_id=${encodeURIComponent(
     META_APP_ID,
   )}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(state)}&scope=${encodeURIComponent(scope)}`;
+};
+
+export const subscribePageToLeadgen = async (
+  pageId: string,
+  pageAccessToken: string,
+): Promise<boolean> => {
+  try {
+    const version = getGraphApiVersion();
+    const url = `https://graph.facebook.com/${version}/${pageId}/subscribed_apps?subscribed_fields=leadgen&access_token=${encodeURIComponent(
+      pageAccessToken,
+    )}`;
+    const res = await fetch(url, { method: 'POST' });
+    const data = (await res.json()) as any;
+
+    if (res.ok && data?.success) {
+      logger.info('[MetaIntegration] Page subscribed to leadgen webhook successfully', { pageId });
+      return true;
+    } else {
+      logger.warn('[MetaIntegration] Failed to subscribe page to leadgen webhook', { pageId, error: data?.error });
+      return false;
+    }
+  } catch (err: any) {
+    logger.error('[MetaIntegration] Error subscribing page to leadgen webhook', { pageId, error: err.message });
+    return false;
+  }
+};
+
+export const subscribePageConnection = async (
+  workspaceId: string,
+  pageConnectionId: string,
+): Promise<{ success: boolean; subscribed: boolean; message: string }> => {
+  const pageConn = await (prisma as any).metaPageConnection.findFirst({
+    where: { id: pageConnectionId, workspaceId },
+  });
+
+  if (!pageConn) {
+    throw new Error('Facebook Page connection not found.');
+  }
+
+  const pageAccessToken = pageConn.pageAccessTokenEncrypted ? decryptToken(pageConn.pageAccessTokenEncrypted) : null;
+  if (!pageAccessToken) {
+    throw new Error('Page access token unavailable or decryption failed.');
+  }
+
+  const isSubscribed = await subscribePageToLeadgen(pageConn.metaPageId, pageAccessToken);
+
+  await (prisma as any).metaPageConnection.update({
+    where: { id: pageConn.id },
+    data: {
+      subscribedToLeadgen: isSubscribed,
+    },
+  });
+
+  if (isSubscribed) {
+    return { success: true, subscribed: true, message: 'Page successfully subscribed to Meta leadgen webhook.' };
+  } else {
+    return { success: false, subscribed: false, message: 'Meta webhook subscription failed. Please verify Page permissions in Meta Business Manager.' };
+  }
 };
 
 export const handleMetaOAuthCallback = async (
@@ -38,9 +109,10 @@ export const handleMetaOAuthCallback = async (
   code: string,
 ): Promise<{ success: boolean; message: string }> => {
   const redirectUri = getRedirectUri();
+  const version = getGraphApiVersion();
 
   // 1. Exchange authorization code for short-lived access token
-  const tokenUrl = `https://graph.facebook.com/${META_GRAPH_API_VERSION}/oauth/access_token?client_id=${encodeURIComponent(
+  const tokenUrl = `https://graph.facebook.com/${version}/oauth/access_token?client_id=${encodeURIComponent(
     META_APP_ID,
   )}&redirect_uri=${encodeURIComponent(redirectUri)}&client_secret=${encodeURIComponent(
     META_APP_SECRET,
@@ -58,7 +130,7 @@ export const handleMetaOAuthCallback = async (
   const shortLivedToken = tokenData.access_token;
 
   // 2. Exchange for long-lived user access token
-  const longLivedUrl = `https://graph.facebook.com/${META_GRAPH_API_VERSION}/oauth/access_token?grant_type=fb_exchange_token&client_id=${encodeURIComponent(
+  const longLivedUrl = `https://graph.facebook.com/${version}/oauth/access_token?grant_type=fb_exchange_token&client_id=${encodeURIComponent(
     META_APP_ID,
   )}&client_secret=${encodeURIComponent(META_APP_SECRET)}&fb_exchange_token=${encodeURIComponent(shortLivedToken)}`;
 
@@ -69,7 +141,7 @@ export const handleMetaOAuthCallback = async (
   const tokenExpiresAt = new Date(Date.now() + expiresIn * 1000);
 
   // 3. Fetch Meta User Profile
-  const meRes = await fetch(`https://graph.facebook.com/${META_GRAPH_API_VERSION}/me?fields=id,name&access_token=${encodeURIComponent(userAccessToken)}`);
+  const meRes = await fetch(`https://graph.facebook.com/${version}/me?fields=id,name&access_token=${encodeURIComponent(userAccessToken)}`);
   const meData = (await meRes.json()) as any;
   const metaUserId = meData.id || 'unknown';
   const metaUserName = meData.name || 'Meta Business Account';
@@ -115,7 +187,7 @@ export const handleMetaOAuthCallback = async (
 
   // 5. Fetch User Pages & Page Access Tokens
   const pagesRes = await fetch(
-    `https://graph.facebook.com/${META_GRAPH_API_VERSION}/me/accounts?fields=id,name,access_token&access_token=${encodeURIComponent(
+    `https://graph.facebook.com/${version}/me/accounts?fields=id,name,access_token&access_token=${encodeURIComponent(
       userAccessToken,
     )}`,
   );
@@ -124,6 +196,8 @@ export const handleMetaOAuthCallback = async (
   if (pagesData.data && Array.isArray(pagesData.data)) {
     for (const page of pagesData.data) {
       const encryptedPageToken = encryptToken(page.access_token);
+      const isSubscribed = await subscribePageToLeadgen(page.id, page.access_token);
+
       const existingPage = await (prisma as any).metaPageConnection.findFirst({
         where: { workspaceId, metaPageId: page.id },
       });
@@ -135,6 +209,7 @@ export const handleMetaOAuthCallback = async (
             pageName: page.name,
             pageAccessTokenEncrypted: encryptedPageToken,
             status: 'ACTIVE',
+            subscribedToLeadgen: isSubscribed,
           },
         });
       } else {
@@ -146,6 +221,7 @@ export const handleMetaOAuthCallback = async (
             pageName: page.name,
             pageAccessTokenEncrypted: encryptedPageToken,
             status: 'ACTIVE',
+            subscribedToLeadgen: isSubscribed,
           },
         });
       }
@@ -343,6 +419,7 @@ export const getMetaConnections = async (workspaceId: string): Promise<any[]> =>
           metaPageId: true,
           pageName: true,
           status: true,
+          subscribedToLeadgen: true,
         },
       },
     },
@@ -386,7 +463,7 @@ export const fetchPageLeadFormsFromMeta = async (workspaceId: string, pageConnec
   }
 
   try {
-    const url = `https://graph.facebook.com/${META_GRAPH_API_VERSION}/${pageConn.metaPageId}/leadgen_forms?fields=id,name,status,created_time,questions&access_token=${encodeURIComponent(
+    const url = `https://graph.facebook.com/${getGraphApiVersion()}/${pageConn.metaPageId}/leadgen_forms?fields=id,name,status,created_time,questions&access_token=${encodeURIComponent(
       pageAccessToken,
     )}`;
     const res = await fetch(url);
@@ -448,7 +525,7 @@ export const fetchFormFieldsFromMeta = async (
   }
 
   try {
-    const url = `https://graph.facebook.com/${META_GRAPH_API_VERSION}/${metaFormId}?fields=id,name,questions,qualifiers&access_token=${encodeURIComponent(
+    const url = `https://graph.facebook.com/${getGraphApiVersion()}/${metaFormId}?fields=id,name,questions,qualifiers&access_token=${encodeURIComponent(
       pageAccessToken,
     )}`;
     const res = await fetch(url);
@@ -601,6 +678,24 @@ export const createAutomation = async (
 
   if (!pageConn) {
     throw new Error('Selected Facebook Page connection is invalid.');
+  }
+
+  // Auto-subscribe page to webhook if not already active
+  if (!pageConn.subscribedToLeadgen && pageConn.pageAccessTokenEncrypted) {
+    try {
+      const pageToken = decryptToken(pageConn.pageAccessTokenEncrypted);
+      if (pageToken) {
+        const isSub = await subscribePageToLeadgen(pageConn.metaPageId, pageToken);
+        if (isSub) {
+          await (prisma as any).metaPageConnection.update({
+            where: { id: pageConn.id },
+            data: { subscribedToLeadgen: true },
+          });
+        }
+      }
+    } catch (err: any) {
+      logger.warn('[MetaIntegration] Auto-subscribe page during automation creation encountered error', { error: err.message });
+    }
   }
 
   let leadSourceId = input.leadSourceId;
@@ -866,11 +961,21 @@ export const processLeadGenWebhook = async (payload: any): Promise<void> => {
         form_id: metaFormId,
       });
 
-      // Locate corresponding MetaLeadForm across workspaces
+      // Locate corresponding MetaLeadForm across workspaces matching form and page
       const forms = await (prisma as any).metaLeadForm.findMany({
-        where: { metaFormId, enabled: true },
+        where: {
+          metaFormId,
+          enabled: true,
+          metaPageConnection: {
+            metaPageId,
+          },
+        },
         include: {
-          metaPageConnection: true,
+          metaPageConnection: {
+            include: {
+              metaConnection: true,
+            },
+          },
           fieldMappings: true,
         },
       });
@@ -893,25 +998,68 @@ export const processLeadGenWebhook = async (payload: any): Promise<void> => {
           meta_lead_id: metaLeadId,
         });
 
-        // Idempotency check: Database Unique Constraint on (workspaceId, metaLeadId)
-        let importRecord: any;
-        try {
-          importRecord = await (prisma as any).metaLeadImport.create({
-            data: {
+        // Idempotency check: Look up existing record by (workspaceId, metaLeadId)
+        let importRecord = await (prisma as any).metaLeadImport.findUnique({
+          where: {
+            workspaceId_metaLeadId: {
               workspaceId,
               metaLeadId,
-              metaPageId,
-              metaFormId,
+            },
+          },
+        });
+
+        if (importRecord) {
+          // If already successfully imported or confirmed duplicate, skip duplicate webhook processing
+          if (importRecord.status === 'IMPORTED' || importRecord.status === 'DUPLICATE') {
+            logger.info('[MetaWebhook] meta.lead.duplicate_skipped', {
+              workspace_id: workspaceId,
+              leadgen_id: metaLeadId,
+              status: importRecord.status,
+            });
+            continue;
+          }
+
+          // If retry or previously failed, re-use existing record and mark PROCESSING
+          importRecord = await (prisma as any).metaLeadImport.update({
+            where: { id: importRecord.id },
+            data: {
               status: 'PROCESSING',
+              attemptCount: { increment: 1 },
+              errorCode: null,
+              errorMessage: null,
               rawPayloadJson: JSON.stringify(value),
             },
           });
-        } catch (err: any) {
-          logger.info('[MetaWebhook] meta.lead.duplicate_skipped', {
-            workspace_id: workspaceId,
-            leadgen_id: metaLeadId,
-          });
-          continue;
+        } else {
+          try {
+            importRecord = await (prisma as any).metaLeadImport.create({
+              data: {
+                workspaceId,
+                metaLeadId,
+                metaPageId,
+                metaFormId,
+                status: 'PROCESSING',
+                attemptCount: 1,
+                rawPayloadJson: JSON.stringify(value),
+              },
+            });
+          } catch (err: any) {
+            importRecord = await (prisma as any).metaLeadImport.findUnique({
+              where: {
+                workspaceId_metaLeadId: {
+                  workspaceId,
+                  metaLeadId,
+                },
+              },
+            });
+            if (!importRecord || importRecord.status === 'IMPORTED' || importRecord.status === 'DUPLICATE') {
+              logger.info('[MetaWebhook] meta.lead.duplicate_skipped', {
+                workspace_id: workspaceId,
+                leadgen_id: metaLeadId,
+              });
+              continue;
+            }
+          }
         }
 
         try {
@@ -928,7 +1076,10 @@ export const processLeadGenWebhook = async (payload: any): Promise<void> => {
             page_id: metaPageId,
           });
 
-          const leadRes = await fetch(`https://graph.facebook.com/${META_GRAPH_API_VERSION}/${metaLeadId}?access_token=${encodeURIComponent(pageAccessToken)}`);
+          const fields = 'id,created_time,ad_id,ad_name,adset_id,adset_name,campaign_id,campaign_name,form_id,is_organic,platform,field_data';
+          const leadRes = await fetch(
+            `https://graph.facebook.com/${getGraphApiVersion()}/${metaLeadId}?fields=${fields}&access_token=${encodeURIComponent(pageAccessToken)}`,
+          );
           const leadData = (await leadRes.json()) as any;
 
           if (!leadRes.ok || leadData.error) {
@@ -948,10 +1099,23 @@ export const processLeadGenWebhook = async (payload: any): Promise<void> => {
             }
           }
 
+          // Build Campaign / Ad attribution details
+          const attributionParts = [
+            leadData.campaign_name ? `Campaign: ${leadData.campaign_name}` : null,
+            leadData.adset_name ? `Adset: ${leadData.adset_name}` : null,
+            leadData.ad_name ? `Ad: ${leadData.ad_name}` : null,
+            leadData.platform ? `Platform: ${String(leadData.platform).toUpperCase()}` : null,
+          ].filter(Boolean);
+
+          let initialRemarks = `Imported via Meta Lead Ads (Form: ${formConfig.formName})`;
+          if (attributionParts.length > 0) {
+            initialRemarks += `\n[Meta Attribution] ${attributionParts.join(' | ')}`;
+          }
+
           // Map Meta fields to Seeakk CreateLeadInput
           const leadInput: any = {
             name: 'Meta Lead',
-            remarks: `Imported via Meta Lead Ads (Form: ${formConfig.formName})`,
+            remarks: initialRemarks,
           };
 
           const mappings = formConfig.fieldMappings || [];
@@ -1047,14 +1211,19 @@ export const processLeadGenWebhook = async (payload: any): Promise<void> => {
             error: err?.message,
             leadgen_id: metaLeadId,
           });
-          
+
+          const isDuplicate =
+            err?.statusCode === 409 ||
+            (typeof err?.message === 'string' &&
+              (err.message.includes('already exists') || err.message.toLowerCase().includes('duplicate')));
+
           await (prisma as any).metaLeadImport.update({
             where: { id: importRecord.id },
             data: {
-              status: 'FAILED_RETRYABLE',
-              errorCode: 'IMPORT_ERROR',
+              status: isDuplicate ? 'DUPLICATE' : 'FAILED_RETRYABLE',
+              errorCode: isDuplicate ? 'DUPLICATE_LEAD' : 'IMPORT_ERROR',
               errorMessage: err?.message || 'Unknown processing error',
-              attemptCount: { increment: 1 },
+              processedAt: new Date(),
             },
           });
         }
@@ -1092,16 +1261,17 @@ export const retryFailedImport = async (workspaceId: string, importId: string): 
   if (!item) throw new Error('Import log not found.');
   if (item.status === 'IMPORTED') throw new Error('Lead is already imported.');
 
-  // Reset status and process
+  // Reset status to PROCESSING
   await (prisma as any).metaLeadImport.update({
     where: { id: importId },
-    data: { status: 'PROCESSING', errorMessage: null },
+    data: { status: 'PROCESSING', errorMessage: null, errorCode: null },
   });
 
-  if (item.rawPayloadJson) {
-    const value = JSON.parse(item.rawPayloadJson);
-    await processLeadGenWebhook({ object: 'page', entry: [{ changes: [{ field: 'leadgen', value }] }] });
-  }
+  const value = item.rawPayloadJson
+    ? JSON.parse(item.rawPayloadJson)
+    : { leadgen_id: item.metaLeadId, form_id: item.metaFormId, page_id: item.metaPageId };
+
+  await processLeadGenWebhook({ object: 'page', entry: [{ changes: [{ field: 'leadgen', value }] }] });
 
   return { success: true, message: 'Retry initiated successfully.' };
 };

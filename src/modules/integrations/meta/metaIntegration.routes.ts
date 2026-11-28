@@ -30,6 +30,7 @@ router.get('/connections', protect, requireModule('META_ADS'), metaController.ge
 router.get('/connections/:connectionId/pages', protect, requireModule('META_ADS'), metaController.getPagesForConnection);
 router.get('/pages/:pageConnectionId/forms', protect, requireModule('META_ADS'), metaController.fetchPageLeadForms);
 router.get('/pages/:pageConnectionId/forms/:metaFormId/fields', protect, requireModule('META_ADS'), metaController.fetchFormFields);
+router.post('/pages/:pageConnectionId/subscribe', protect, requireModule('META_ADS'), metaController.subscribePage);
 router.get('/seeakk-lead-fields', protect, requireModule('META_ADS'), metaController.getSeeakkLeadFields);
 
 router.get('/automations', protect, requireModule('META_ADS'), metaController.listAutomations);
