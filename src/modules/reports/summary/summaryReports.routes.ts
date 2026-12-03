@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { protect, checkAnyPermission } from '../../../middlewares/authMiddleware';
-import { getOverviewCardController, getTimelineController, getLeadsSummaryController, getFollowupsSummaryController, getExtensionsSummaryController, getStageMovementsSummaryController, getRevenueSummaryController, getAttendanceSummaryController, getTargetsSummaryController, getAuditSummaryController, getLeadUpdatesController, getApprovalsSummaryController, getCompanySummaryController, getFollowupsDetailReportController, getFollowupsPerformanceReportController, getFollowupsLatestNotesReportController, exportSummaryReportController } from './summaryReports.controller';
+import { getOverviewCardController, getTimelineController, getLeadsSummaryController, getFollowupsSummaryController, getExtensionsSummaryController, getStageMovementsSummaryController, getRevenueSummaryController, getAttendanceSummaryController, getTargetsSummaryController, getAuditSummaryController, getLeadUpdatesController, getApprovalsSummaryController, getCompanySummaryController, getFollowupsDetailReportController, getFollowupsPerformanceReportController, getFollowupsLatestNotesReportController, exportSummaryReportController, exportAttendanceReportController } from './summaryReports.controller';
 
 const router = Router();
 
@@ -18,6 +18,8 @@ router.get('/extensions', getExtensionsSummaryController);
 router.get('/stage-movements', getStageMovementsSummaryController);
 router.get('/revenue', getRevenueSummaryController);
 router.get('/attendance', getAttendanceSummaryController);
+router.get('/attendance/export', exportAttendanceReportController);
+router.post('/attendance/export', exportAttendanceReportController);
 router.get('/targets', getTargetsSummaryController);
 router.get('/audit', getAuditSummaryController);
 router.get('/lead-updates', getLeadUpdatesController);

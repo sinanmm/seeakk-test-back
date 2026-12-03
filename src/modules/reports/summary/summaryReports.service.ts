@@ -3,8 +3,20 @@ import { Prisma } from '@prisma/client';
 import moment from 'moment-timezone';
 import { getWorkspaceTimeZone } from '../../../services/User/followupService';
 import { formatTimeInTimezone, resolveWorkspaceTimezone } from '../../../utils/timezoneContext';
+import { getAssignedSubordinateUserIds } from '../../../services/User/adminUserService';
 
 const db = prisma as any;
+
+export const MAX_ATTENDANCE_EXPORT_RECORDS = 50000;
+export const DEFAULT_ATTENDANCE_EXPORT_BATCH_SIZE = 500;
+
+export interface SummaryActor {
+  id: string;
+  roleId?: string | null;
+  role?: { name?: string | null } | string | null;
+  permissions?: string[];
+  officeId?: string | null;
+}
 
 export interface SummaryFilterDto {
   workspaceId: string;
@@ -17,6 +29,7 @@ export interface SummaryFilterDto {
   branchId?: string;
   officeId?: string;
   departmentId?: string;
+  supervisorId?: string;
   page?: number;
   limit?: number;
 }
@@ -80,6 +93,194 @@ const parseCalendarDateForDb = (dateInput?: string, timeZone = 'Asia/Kolkata'): 
     dateStr = m.isValid() ? m.format('YYYY-MM-DD') : dateInput.slice(0, 10);
   }
   return new Date(`${dateStr}T00:00:00.000Z`);
+};
+
+const normalizeActorRoleKey = (actor?: SummaryActor): string => {
+  if (!actor?.role) return '';
+  const raw = typeof actor.role === 'string' ? actor.role : actor.role.name || '';
+  return raw.toLowerCase().trim().replace(/[\s_-]+/g, '');
+};
+
+const resolveActorPermissionsSet = async (actor: SummaryActor): Promise<Set<string>> => {
+  if (Array.isArray(actor.permissions) && actor.permissions.length > 0) {
+    return new Set(actor.permissions);
+  }
+  if (!actor.roleId) return new Set();
+  const rolePermissions = await db.rolePermission.findMany({
+    where: { roleId: actor.roleId },
+    include: { permission: { select: { key: true } } },
+  });
+  return new Set(rolePermissions.map((rp: any) => rp.permission.key));
+};
+
+/**
+ * Resolves the permitted workspace user IDs an actor can access in Attendance Reports.
+ * Preserves existing workspace isolation and full report access for admins/managers while
+ * strictly enforcing supervisor, own-office, and self-only boundaries for restricted roles.
+ */
+export const resolveAttendanceReportUserScope = async (
+  workspaceId: string,
+  actor?: SummaryActor,
+): Promise<string[] | 'ALL'> => {
+  if (!actor?.id) return 'ALL';
+
+  const roleKey = normalizeActorRoleKey(actor);
+  if (roleKey === 'superadmin' || roleKey === 'admin') {
+    return 'ALL';
+  }
+
+  const ownedWorkspace = await db.workspace.findFirst({
+    where: { id: workspaceId, ownerId: actor.id },
+    select: { id: true },
+  });
+  if (ownedWorkspace) {
+    return 'ALL';
+  }
+
+  const permissions = await resolveActorPermissionsSet(actor);
+
+  const hasAllPermission =
+    permissions.has('*') ||
+    permissions.has('SYSTEM_CONFIG') ||
+    permissions.has('view_all_attendance') ||
+    permissions.has('view_all_attendance_calendar') ||
+    permissions.has('manage_attendance') ||
+    permissions.has('ATTENDANCE_APPROVE') ||
+    permissions.has('USERS_VIEW') ||
+    permissions.has('LEADS_VIEW_ALL') ||
+    permissions.has('DASHBOARD_VIEW_ALL') ||
+    permissions.has('DASHBOARD_VIEW_ALL_OFFICES');
+
+  if (hasAllPermission) {
+    return 'ALL';
+  }
+
+  const hasAssignedScope =
+    permissions.has('ASSIGNED_USERS_VIEW') ||
+    permissions.has('view_assigned_attendance_calendar') ||
+    permissions.has('approve_attendance') ||
+    permissions.has('LEADS_VIEW_TEAM') ||
+    permissions.has('DASHBOARD_VIEW_ASSIGNED') ||
+    permissions.has('DASHBOARD_VIEW_ASSIGNED_OFFICES');
+
+  const hasOwnOfficeScope = permissions.has('DASHBOARD_VIEW_OWN_OFFICE');
+  const hasOwnScope =
+    permissions.has('DASHBOARD_VIEW_OWN') ||
+    permissions.has('LEADS_VIEW_OWN') ||
+    permissions.has('view_own_attendance') ||
+    permissions.has('view_attendance') ||
+    permissions.has('view_own_attendance_calendar');
+
+  if (hasAssignedScope) {
+    const allowedIds = new Set<string>([actor.id]);
+    const subordinates = await getAssignedSubordinateUserIds(workspaceId, actor.id);
+    subordinates.forEach((id) => allowedIds.add(id));
+
+    if (hasOwnOfficeScope && actor.officeId) {
+      const officeUsers = await db.user.findMany({
+        where: { workspaceId, officeId: actor.officeId, deletedAt: null },
+        select: { id: true },
+      });
+      officeUsers.forEach((u: { id: string }) => allowedIds.add(u.id));
+    }
+
+    return Array.from(allowedIds);
+  }
+
+  if (hasOwnOfficeScope && actor.officeId) {
+    const officeUsers = await db.user.findMany({
+      where: { workspaceId, officeId: actor.officeId, deletedAt: null },
+      select: { id: true },
+    });
+    const allowedIds = new Set<string>([actor.id]);
+    officeUsers.forEach((u: { id: string }) => allowedIds.add(u.id));
+    return Array.from(allowedIds);
+  }
+
+  if (hasOwnScope) {
+    return [actor.id];
+  }
+
+  return 'ALL';
+};
+
+const intersectIdLists = (a: string[] | null, b: string[]): string[] => {
+  if (a === null) return b;
+  const setB = new Set(b);
+  return a.filter((id) => setB.has(id));
+};
+
+export const resolveAttendanceEffectiveUserFilter = async (
+  filters: SummaryFilterDto,
+  actor?: SummaryActor,
+) => {
+  let candidateIds: string[] | null = null;
+
+  const rbacScope = await resolveAttendanceReportUserScope(filters.workspaceId, actor);
+  if (rbacScope !== 'ALL') {
+    candidateIds = intersectIdLists(candidateIds, rbacScope);
+  }
+
+  const explicitUserIds = getUserFilterIds(filters.userId);
+  if (explicitUserIds && explicitUserIds.length > 0) {
+    candidateIds = intersectIdLists(candidateIds, explicitUserIds);
+  }
+
+  const officeId = filters.officeId || filters.branchId;
+  const departmentId = filters.departmentId;
+  const role = filters.role;
+  const supervisorId = filters.supervisorId;
+
+  if (officeId || departmentId || role || supervisorId) {
+    const userWhere: any = {
+      workspaceId: filters.workspaceId,
+      deletedAt: null,
+    };
+    if (officeId) userWhere.officeId = officeId;
+    if (departmentId) userWhere.departmentId = departmentId;
+    if (supervisorId) userWhere.supervisorId = supervisorId;
+    if (role) {
+      userWhere.OR = [
+        { roleId: role },
+        { role: { name: { equals: role, mode: 'insensitive' } } },
+      ];
+    }
+
+    const matchingUsers = await db.user.findMany({
+      where: userWhere,
+      select: { id: true },
+    });
+    const matchingIds = matchingUsers.map((user: { id: string }) => user.id);
+    candidateIds = intersectIdLists(candidateIds, matchingIds);
+  }
+
+  if (candidateIds === null) {
+    return undefined;
+  }
+
+  return { in: candidateIds };
+};
+
+export const buildAttendanceSummaryWhere = async (
+  filters: SummaryFilterDto,
+  actor?: SummaryActor,
+) => {
+  const where: any = { workspaceId: filters.workspaceId };
+  const timeZone = await resolveWorkspaceTimezone(filters.workspaceId);
+
+  const startDbDate = parseCalendarDateForDb(filters.startDate, timeZone);
+  const endDbDate = parseCalendarDateForDb(filters.endDate, timeZone);
+
+  if (startDbDate || endDbDate) {
+    where.date = {};
+    if (startDbDate) where.date.gte = startDbDate;
+    if (endDbDate) where.date.lte = endDbDate;
+  }
+
+  const userFilter = await resolveAttendanceEffectiveUserFilter(filters, actor);
+  if (userFilter) where.userId = userFilter;
+
+  return { where, timeZone };
 };
 
 // Activity Timeline
@@ -255,47 +456,29 @@ export const getStageMovementsSummary = async (filters: SummaryFilterDto) => {
   };
 };
 
-export const getAttendanceSummary = async (filters: SummaryFilterDto) => {
-  const page = Number(filters.page) || 1;
-  const limit = Number(filters.limit) || 20;
+const ATTENDANCE_REPORT_ORDER_BY = [
+  { date: 'desc' as const },
+  { createdAt: 'desc' as const },
+  { id: 'asc' as const },
+];
 
-  const where: any = { workspaceId: filters.workspaceId };
-  const timeZone = await resolveWorkspaceTimezone(filters.workspaceId);
+const enrichAttendanceSummaryRecords = async (records: any[], timeZone: string) => {
+  if (!records || records.length === 0) return [];
 
-  const startDbDate = parseCalendarDateForDb(filters.startDate, timeZone);
-  const endDbDate = parseCalendarDateForDb(filters.endDate, timeZone);
+  const approverIds = Array.from(
+    new Set(records.map((r: any) => r.approvedBy).filter(Boolean)),
+  ) as string[];
 
-  if (startDbDate || endDbDate) {
-    where.date = {};
-    if (startDbDate) where.date.gte = startDbDate;
-    if (endDbDate) where.date.lte = endDbDate;
-  }
-  const userFilter = await getEffectiveUserFilter(filters);
-  if (userFilter) where.userId = userFilter;
+  const approvers =
+    approverIds.length > 0
+      ? await prisma.user.findMany({
+          where: { id: { in: approverIds } },
+          select: { id: true, name: true },
+        })
+      : [];
+  const approverMap = new Map(approvers.map((a) => [a.id, a.name]));
 
-  const attendance = await db.attendanceRecord.findMany({
-    where,
-    include: {
-      user: {
-        select: {
-          name: true,
-          attendanceSchedule: true,
-        },
-      },
-    },
-    orderBy: { date: 'desc' },
-    skip: (page - 1) * limit,
-    take: limit,
-  });
-
-  const approverIds = Array.from(new Set(attendance.map((r: any) => r.approvedBy).filter(Boolean))) as string[];
-  const approvers = await prisma.user.findMany({
-    where: { id: { in: approverIds } },
-    select: { id: true, name: true },
-  });
-  const approverMap = new Map(approvers.map(a => [a.id, a.name]));
-
-  const recordsWithApprover = attendance.map((r: any) => ({
+  return records.map((r: any) => ({
     ...r,
     approvedByName: r.approvedBy ? approverMap.get(r.approvedBy) || 'Unknown' : null,
     checkInTime: r.checkInTime ? formatTimeInTimezone(r.checkInTime, timeZone) : null,
@@ -304,10 +487,120 @@ export const getAttendanceSummary = async (filters: SummaryFilterDto) => {
     rawCheckOutTime: r.checkOutTime,
     timeZone,
   }));
+};
 
-  const total = await db.attendanceRecord.count({ where });
+export const getAttendanceSummary = async (filters: SummaryFilterDto, actor?: SummaryActor) => {
+  const page = Number(filters.page) || 1;
+  const limit = Number(filters.limit) || 20;
+
+  const { where, timeZone } = await buildAttendanceSummaryWhere(filters, actor);
+
+  const [attendance, total] = await Promise.all([
+    db.attendanceRecord.findMany({
+      where,
+      include: {
+        user: {
+          select: {
+            name: true,
+            attendanceSchedule: true,
+          },
+        },
+      },
+      orderBy: ATTENDANCE_REPORT_ORDER_BY,
+      skip: (page - 1) * limit,
+      take: limit,
+    }),
+    db.attendanceRecord.count({ where }),
+  ]);
+
+  const recordsWithApprover = await enrichAttendanceSummaryRecords(attendance, timeZone);
 
   return { data: recordsWithApprover, pagination: { total, page, limit, totalPages: Math.ceil(total / limit) } };
+};
+
+/**
+ * Retrieves EVERY matching Attendance Report record across all pagination pages
+ * using cursor-based batching and stable deterministic ordering, while sharing
+ * the exact same filter, timezone, and actor visibility rules as getAttendanceSummary.
+ */
+export const fetchAllAttendanceSummaryBatched = async (
+  filters: SummaryFilterDto,
+  actor?: SummaryActor,
+  options?: {
+    batchSize?: number;
+    maxRecords?: number;
+    onBatch?: (rows: any[], meta: { total: number; timeZone: string }) => Promise<void> | void;
+  },
+): Promise<{ data: any[]; total: number; timeZone: string }> => {
+  const batchSize = Math.max(50, Math.min(options?.batchSize || DEFAULT_ATTENDANCE_EXPORT_BATCH_SIZE, 2000));
+  const maxRecords = options?.maxRecords || MAX_ATTENDANCE_EXPORT_RECORDS;
+
+  const { where, timeZone } = await buildAttendanceSummaryWhere(filters, actor);
+  const total: number = await db.attendanceRecord.count({ where });
+
+  if (total > maxRecords) {
+    const err: any = new Error(
+      `Export exceeds maximum limit of ${maxRecords.toLocaleString()} records (${total.toLocaleString()} found). Please narrow your date range or employee filters.`,
+    );
+    err.statusCode = 422;
+    throw err;
+  }
+
+  if (total === 0) {
+    return { data: [], total: 0, timeZone };
+  }
+
+  const allRecords: any[] = [];
+  const seenIds = new Set<string>();
+  let cursorId: string | undefined = undefined;
+
+  while (true) {
+    const batch: any[] = await db.attendanceRecord.findMany({
+      where,
+      include: {
+        user: {
+          select: {
+            name: true,
+            attendanceSchedule: true,
+          },
+        },
+      },
+      orderBy: ATTENDANCE_REPORT_ORDER_BY,
+      ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
+      take: batchSize,
+    });
+
+    if (!batch || batch.length === 0) {
+      break;
+    }
+
+    const dedupedBatch = batch.filter((item) => {
+      if (!item?.id) return true;
+      if (seenIds.has(item.id)) return false;
+      seenIds.add(item.id);
+      return true;
+    });
+
+    if (dedupedBatch.length > 0) {
+      const enrichedBatch = await enrichAttendanceSummaryRecords(dedupedBatch, timeZone);
+      if (options?.onBatch) {
+        await options.onBatch(enrichedBatch, { total, timeZone });
+      } else {
+        allRecords.push(...enrichedBatch);
+      }
+    }
+
+    if (batch.length < batchSize) {
+      break;
+    }
+
+    cursorId = batch[batch.length - 1]?.id;
+    if (!cursorId) {
+      break;
+    }
+  }
+
+  return { data: allRecords, total, timeZone };
 };
 
 export const getExtensionsSummary = async (filters: SummaryFilterDto) => {
