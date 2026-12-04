@@ -280,7 +280,20 @@ export const getEmployeeActivitySummaryController = async (req: Request, res: Re
     );
     return res.json({ success: true, data });
   } catch (error: any) {
-    return res.status(error?.statusCode || 500).json({ success: false, message: error.message });
+    const status = Number(error?.statusCode) || 500;
+    console.error('[SummaryReports] getEmployeeActivitySummary failed', {
+      status,
+      workspaceId: req.user?.workspaceId,
+      actorId: req.user?.id,
+      errorName: error?.name,
+      errorCode: error?.code,
+      message: error?.message,
+      stack: status >= 500 ? error?.stack : undefined,
+    });
+    return res.status(status).json({
+      success: false,
+      message: status >= 500 ? 'Internal Server Error: Something went wrong on our end.' : error.message,
+    });
   }
 };
 
@@ -380,7 +393,7 @@ export const exportSummaryReportController = async (req: Request, res: Response)
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
       })
-      .catch(() => {});
+      .catch(() => { });
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     if (mode === 'pdf') {
@@ -390,7 +403,20 @@ export const exportSummaryReportController = async (req: Request, res: Response)
     }
     return res.status(200).send(html);
   } catch (error: any) {
-    return res.status(error?.statusCode || 500).json({ success: false, message: error.message });
+    const status = Number(error?.statusCode) || 500;
+    console.error('[SummaryReports] exportSummaryReport failed', {
+      status,
+      workspaceId: req.user?.workspaceId,
+      actorId: req.user?.id,
+      errorName: error?.name,
+      errorCode: error?.code,
+      message: error?.message,
+      stack: status >= 500 ? error?.stack : undefined,
+    });
+    return res.status(status).json({
+      success: false,
+      message: status >= 500 ? 'Internal Server Error: Something went wrong on our end.' : error.message,
+    });
   }
 };
 
@@ -502,7 +528,7 @@ export const exportAttendanceReportController = async (req: Request, res: Respon
           ipAddress: req.ip,
           userAgent: req.headers['user-agent'],
         })
-        .catch(() => {});
+        .catch(() => { });
       return;
     }
 
@@ -519,7 +545,7 @@ export const exportAttendanceReportController = async (req: Request, res: Respon
         ipAddress: req.ip,
         userAgent: req.headers['user-agent'],
       })
-      .catch(() => {});
+      .catch(() => { });
 
     if (format === 'xlsx') {
       const excelBuffer = await generateAttendanceExcelBuffer({

@@ -757,3 +757,115 @@ test('Full Summary Report HTML & Print/PDF export includes all timeline events a
     restorePrisma(snap);
   }
 });
+
+test('LeadTotalAmountHistory uses createdAt (never changedAt), All Users sentinels, missing historical fields & timelineLimit bounds', async () => {
+  const snap = snapshotPrisma();
+  try {
+    setupDefaultMocks();
+
+    let amountWhereCaptured: any = null;
+    let amountOrderCaptured: any = null;
+    db.leadTotalAmountHistory.findMany = async (args: any) => {
+      amountWhereCaptured = args?.where;
+      amountOrderCaptured = args?.orderBy;
+      return [
+        {
+          id: 'amt-1',
+          leadId: 'lead-amt-1',
+          oldAmount: 10000,
+          newAmount: 25000,
+          changedById: 'emp-1',
+          reason: 'Revised package',
+          createdAt: new Date('2026-12-04T06:00:00.000Z'),
+          lead: { id: 'lead-amt-1', name: 'Apex Academy', sourceId: null, stageId: 'stg-2', assignedToId: 'emp-1', createdById: 'emp-1', deletedAt: null },
+        },
+      ];
+    };
+
+    // Historical incomplete stage transition (missing previous stage & stage name) + empty completion note
+    db.leadStageHistory.findMany = async () => [
+      {
+        id: 'stg-incomplete-1',
+        workspaceId: 'ws-1',
+        leadId: 'lead-amt-1',
+        fromStageId: null,
+        fromStageName: null,
+        toStageId: 'stg-2',
+        toStageName: null,
+        changedById: 'emp-1',
+        changedAt: new Date('2026-12-04T07:00:00.000Z'),
+        lead: { id: 'lead-amt-1', name: 'Apex Academy', sourceId: null, stageId: 'stg-2', assignedToId: 'emp-1', createdById: 'emp-1', deletedAt: null },
+      },
+    ];
+
+    // 35 remarks to verify timelineLimit=25 slices timeline while keeping KPIs at 35
+    db.leadRemark.findMany = async () =>
+      Array.from({ length: 35 }, (_, idx) => ({
+        id: `rem-${idx + 1}`,
+        workspaceId: 'ws-1',
+        leadId: 'lead-amt-1',
+        createdById: idx % 2 === 0 ? 'emp-1' : 'emp-2',
+        text: `Remark note ${idx + 1}`,
+        createdAt: new Date(new Date('2026-12-04T08:00:00.000Z').getTime() + idx * 5000),
+        createdBy: { id: idx % 2 === 0 ? 'emp-1' : 'emp-2', name: idx % 2 === 0 ? 'Alice Agent' : 'Bob Executive' },
+        lead: { id: 'lead-amt-1', name: 'Apex Academy', sourceId: null, stageId: 'stg-2', assignedToId: 'emp-1', createdById: 'emp-1', deletedAt: null },
+      }));
+
+    // Test All Users sentinel ('all') + timelineLimit=25
+    const allUsersRes = await getEmployeeActivitySummary(
+      { workspaceId: 'ws-1', userId: 'all', startDate: '2026-12-04', endDate: '2026-12-04', timelineLimit: 25 },
+      adminActor,
+    );
+
+    assert.ok(amountWhereCaptured?.createdAt, 'LeadTotalAmountHistory query MUST filter by createdAt');
+    assert.strictEqual(amountWhereCaptured?.changedAt, undefined, 'LeadTotalAmountHistory MUST NOT query non-existent changedAt');
+    assert.deepStrictEqual(amountOrderCaptured, { createdAt: 'desc' });
+
+    assert.strictEqual(allUsersRes.scope.userMode, 'all');
+    assert.strictEqual(allUsersRes.employees.length, 3);
+    assert.strictEqual(allUsersRes.combined.leadActivity.remarksAddedCount, 35, 'Full KPI total must remain 35 despite timelineLimit=25');
+    assert.strictEqual(allUsersRes.combined.leadActivity.fieldChangesCount, 1);
+    assert.strictEqual(allUsersRes.timeline.items.length, 25, 'Timeline page size must respect timelineLimit=25');
+    assert.strictEqual(allUsersRes.timeline.total, 37, 'Total timeline events count (35 remarks + 1 amount edit + 1 stage change) must be untruncated');
+
+    const incompleteStageItem = allUsersRes.timeline.items.find((i) => i.id === 'stage-stg-incomplete-1') ||
+      (await getEmployeeActivitySummary(
+        { workspaceId: 'ws-1', userId: '', startDate: '2026-12-04', endDate: '2026-12-04', timelineLimit: 200 },
+        adminActor,
+      )).timeline.items.find((i) => i.id === 'stage-stg-incomplete-1');
+    assert.ok(incompleteStageItem, 'Historical incomplete stage record must still appear');
+    assert.strictEqual(incompleteStageItem?.fromValue, 'Not recorded');
+    assert.strictEqual(incompleteStageItem?.toValue, 'Proposal');
+
+    // Test excessive timelineLimit (5000 -> clamped safely to 200)
+    const clampedRes = await getEmployeeActivitySummary(
+      { workspaceId: 'ws-1', startDate: '2026-12-04', endDate: '2026-12-04', timelineLimit: 5000 },
+      adminActor,
+    );
+    assert.strictEqual(clampedRes.timeline.limit, 200);
+
+    // Test invalid timelineLimit values (-5, NaN) return controlled 400 validation errors via controller
+    let invalidStatus = 0;
+    let invalidPayload: any = null;
+    const badReq: any = {
+      user: { id: 'admin-1', workspaceId: 'ws-1', role: { name: 'Admin' }, permissions: ['REPORTS_VIEW'] },
+      query: { startDate: '2026-12-04', endDate: '2026-12-04', timelineLimit: '-5' },
+      body: {},
+    };
+    const badRes: any = {
+      status(code: number) {
+        invalidStatus = code;
+        return this;
+      },
+      json(body: any) {
+        invalidPayload = body;
+        return this;
+      },
+    };
+    await getEmployeeActivitySummaryController(badReq, badRes);
+    assert.strictEqual(invalidStatus, 400);
+    assert.strictEqual(invalidPayload?.success, false);
+  } finally {
+    restorePrisma(snap);
+  }
+});

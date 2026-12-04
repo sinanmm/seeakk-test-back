@@ -9,7 +9,7 @@ import {
   SummaryFilterDto,
 } from './summaryReports.service';
 
-const db = prisma as any;
+const db = prisma;
 
 export interface EmployeeSummaryFilters extends SummaryFilterDto {
   substageIds?: string[];
@@ -563,6 +563,29 @@ export const getEmployeeActivitySummary = async (
   filters: EmployeeSummaryFilters,
   actor?: SummaryActor,
 ): Promise<EmployeeActivitySummaryResponse> => {
+  const rawPage = filters.timelinePage as unknown;
+  const parsedPage =
+    rawPage === undefined || rawPage === null || String(rawPage).trim() === ''
+      ? 1
+      : Number(rawPage);
+  if (!Number.isFinite(parsedPage) || parsedPage < 1 || !Number.isInteger(parsedPage)) {
+    const err: any = new Error('Invalid timelinePage parameter: must be a positive integer');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const rawLimit = filters.timelineLimit as unknown;
+  const parsedLimit =
+    rawLimit === undefined || rawLimit === null || String(rawLimit).trim() === ''
+      ? 50
+      : Number(rawLimit);
+  if (!Number.isFinite(parsedLimit) || parsedLimit < 1 || !Number.isInteger(parsedLimit)) {
+    const err: any = new Error('Invalid timelineLimit parameter: must be a positive integer');
+    err.statusCode = 400;
+    throw err;
+  }
+  const boundedLimit = Math.min(200, Math.max(1, parsedLimit));
+
   const bounds = await getWorkspaceDateBounds(
     filters.workspaceId,
     filters.startDate || moment().format('YYYY-MM-DD'),
@@ -612,13 +635,20 @@ export const getEmployeeActivitySummary = async (
   const targetUserIds = targetUsers.map((u) => u.id);
   const userMap = new Map<string, any>(targetUsers.map((u) => [u.id, u]));
 
-  const explicitCount = Array.isArray(filters.userId)
-    ? filters.userId.length
-    : filters.userId
-      ? 1
-      : 0;
+  const normalizedExplicitUserIds = (Array.isArray(filters.userId)
+    ? filters.userId
+    : typeof filters.userId === 'string'
+      ? filters.userId.split(',')
+      : []
+  )
+    .map((v) => String(v ?? '').trim())
+    .filter((v) => {
+      const lower = v.toLowerCase();
+      return Boolean(v) && lower !== 'all' && lower !== 'all_users' && lower !== 'null' && lower !== 'undefined';
+    });
+  const explicitCount = normalizedExplicitUserIds.length;
   const userMode: 'single' | 'multiple' | 'all' =
-    explicitCount === 1 || targetUserIds.length === 1
+    explicitCount === 1 || (explicitCount === 0 && targetUserIds.length === 1)
       ? 'single'
       : explicitCount > 1
         ? 'multiple'
@@ -647,8 +677,8 @@ export const getEmployeeActivitySummary = async (
       timeline: {
         items: [],
         total: 0,
-        page: Number(filters.timelinePage) || 1,
-        limit: Number(filters.timelineLimit) || 50,
+        page: parsedPage,
+        limit: boundedLimit,
         totalPages: 1,
       },
     };
@@ -673,6 +703,14 @@ export const getEmployeeActivitySummary = async (
   // Optional Lead-specific filters (apply strictly to lead/call records, NEVER to attendance)
   const leadSourceFilter = filters.leadSource?.trim() || undefined;
   const leadStageFilter = filters.leadStage?.trim() || undefined;
+  const normalizedSubstageIds = Array.isArray(filters.substageIds)
+    ? filters.substageIds.map((s) => String(s).trim()).filter(Boolean)
+    : typeof filters.substageIds === 'string'
+      ? String(filters.substageIds)
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
   const matchesLeadFilter = (lead?: any): boolean => {
     if (!leadSourceFilter && !leadStageFilter) return true;
     if (!lead) return false;
@@ -828,17 +866,17 @@ export const getEmployeeActivitySummary = async (
       },
       orderBy: { changedAt: 'desc' },
     }),
-    // 10. LeadTotalAmountHistory
+    // 10. LeadTotalAmountHistory (model stores createdAt, not changedAt)
     db.leadTotalAmountHistory.findMany({
       where: {
         changedById: { in: targetUserIds },
-        changedAt: dateFilter,
+        createdAt: dateFilter,
         lead: { workspaceId: filters.workspaceId },
       },
       include: {
         lead: { select: { id: true, name: true, sourceId: true, stageId: true, assignedToId: true, createdById: true, deletedAt: true } },
       },
-      orderBy: { changedAt: 'desc' },
+      orderBy: { createdAt: 'desc' },
     }),
     // 11. LeadStageHistory (actual stage transitions attributed to changedById!)
     db.leadStageHistory.findMany({
@@ -929,7 +967,7 @@ export const getEmployeeActivitySummary = async (
         workspaceId: filters.workspaceId,
         userId: { in: targetUserIds },
         submittedAt: dateFilter,
-        ...(filters.substageIds && filters.substageIds.length > 0 ? { substageId: { in: filters.substageIds } } : {}),
+        ...(normalizedSubstageIds.length > 0 ? { substageId: { in: normalizedSubstageIds } } : {}),
         ...(leadStageFilter ? { targetStageId: leadStageFilter } : {}),
       },
       include: {
@@ -1158,7 +1196,7 @@ export const getEmployeeActivitySummary = async (
       leadId: f.leadId,
       leadName: f.lead?.name || 'Unknown Lead',
       followupType: String(f.type || 'CALL').replace(/_/g, ' '),
-      scheduledAt: new Date(f.scheduledAt).toISOString(),
+      scheduledAt: f.scheduledAt && !Number.isNaN(new Date(f.scheduledAt).getTime()) ? new Date(f.scheduledAt).toISOString() : '',
       completedAt: new Date(f.completedAt).toISOString(),
       completionNote,
       completedById: f.userId,
@@ -1189,7 +1227,7 @@ export const getEmployeeActivitySummary = async (
       remarkOrNote: completionNote,
       metadata: {
         followUpType: String(f.type || 'CALL').replace(/_/g, ' '),
-        scheduledAt: moment(f.scheduledAt).tz(timeZone).format('DD MMM YYYY, hh:mm A'),
+        scheduledAt: f.scheduledAt && moment(f.scheduledAt).isValid() ? moment(f.scheduledAt).tz(timeZone).format('DD MMM YYYY, hh:mm A') : 'Not recorded',
         completedAt: moment(f.completedAt).tz(timeZone).format('DD MMM YYYY, hh:mm A'),
       },
     });
@@ -1317,8 +1355,8 @@ export const getEmployeeActivitySummary = async (
       leadId: hist.leadId,
       leadName: hist.lead?.name || 'Unknown Lead',
       canOpenLead: canActorOpenLead(hist.lead),
-      fromValue: hist.fromStageName || (hist.fromStageId ? stageMap.get(hist.fromStageId)?.name : null) || 'None',
-      toValue: hist.toStageName || toStage?.name || 'Unknown',
+      fromValue: hist.fromStageName || (hist.fromStageId ? stageMap.get(hist.fromStageId)?.name : null) || 'Not recorded',
+      toValue: hist.toStageName || toStage?.name || 'Not recorded',
     });
   });
 
@@ -1493,11 +1531,13 @@ export const getEmployeeActivitySummary = async (
   });
 
   amountHistories.forEach((hist: any) => {
+    const histTimestamp = hist.createdAt ?? hist.changedAt;
+    if (!histTimestamp || Number.isNaN(new Date(histTimestamp).getTime())) return;
     recordLeadEdit(
       `amt-${hist.id}`,
       hist.changedById,
       hist.lead,
-      new Date(hist.changedAt),
+      new Date(histTimestamp),
       [{ fieldKey: 'totalAmount', oldValue: hist.oldAmount, newValue: hist.newAmount }],
       hist.reason || null,
     );
@@ -1712,10 +1752,10 @@ export const getEmployeeActivitySummary = async (
   combinedCalls.recentCalls.sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
 
   const totalTimeline = groupedTimeline.length;
-  const page = Math.max(1, Number(filters.timelinePage) || 1);
+  const page = parsedPage;
   const limit = filters.includeFullTimeline
     ? Math.max(1, totalTimeline)
-    : Math.min(200, Math.max(10, Number(filters.timelineLimit) || 50));
+    : boundedLimit;
   const pagedTimeline = filters.includeFullTimeline
     ? groupedTimeline
     : groupedTimeline.slice((page - 1) * limit, page * limit);

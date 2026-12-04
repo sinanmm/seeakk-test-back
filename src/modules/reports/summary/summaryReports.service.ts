@@ -34,17 +34,29 @@ export interface SummaryFilterDto {
   limit?: number;
 }
 
+const normalizeSingleUserToken = (val: unknown): string | null => {
+  const s = String(val ?? '').trim();
+  if (!s) return null;
+  const lower = s.toLowerCase();
+  if (lower === 'all' || lower === 'all_users' || lower === 'undefined' || lower === 'null') {
+    return null;
+  }
+  return s;
+};
+
 const getUserFilter = (userId?: string | string[]) => {
-  if (!userId) return undefined;
-  if (Array.isArray(userId) && userId.length > 0) return { in: userId };
-  if (typeof userId === 'string') return userId;
-  return undefined;
+  const ids = getUserFilterIds(userId);
+  if (!ids || ids.length === 0) return undefined;
+  return ids.length === 1 ? ids[0] : { in: ids };
 };
 
 const getUserFilterIds = (userId?: string | string[]): string[] | undefined => {
   if (!userId) return undefined;
-  if (Array.isArray(userId)) return userId.filter(Boolean);
-  return userId ? [userId] : undefined;
+  const rawList = Array.isArray(userId) ? userId : String(userId).split(',');
+  const cleaned = Array.from(
+    new Set(rawList.map(normalizeSingleUserToken).filter((v): v is string => Boolean(v))),
+  );
+  return cleaned.length > 0 ? cleaned : undefined;
 };
 
 const getEffectiveUserFilter = async (filters: SummaryFilterDto) => {
@@ -80,9 +92,12 @@ const normalizeDateOnlyString = (dateInput?: string, timeZone = 'Asia/Kolkata'):
   if (!dateInput) return undefined;
   const trimmed = String(dateInput).trim();
   if (!trimmed) return undefined;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const strict = moment.tz(trimmed, 'YYYY-MM-DD', true, timeZone);
+    return strict.isValid() ? trimmed : undefined;
+  }
   const m = moment.tz(trimmed, timeZone);
-  return m.isValid() ? m.format('YYYY-MM-DD') : trimmed.slice(0, 10);
+  return m.isValid() ? m.format('YYYY-MM-DD') : undefined;
 };
 
 export const getWorkspaceDateBounds = async (
@@ -443,9 +458,9 @@ export const getFollowupsSummary = async (filters: SummaryFilterDto, actor?: Sum
   });
   const total = await db.leadActivity.count({ where });
 
-  return { 
-    data: followups.map((act: any) => ({ ...act, activityType: act.action, createdBy: act.performedBy })), 
-    pagination: { total, page, limit, totalPages: Math.ceil(total / limit) } 
+  return {
+    data: followups.map((act: any) => ({ ...act, activityType: act.action, createdBy: act.performedBy })),
+    pagination: { total, page, limit, totalPages: Math.ceil(total / limit) }
   };
 };
 
@@ -471,9 +486,9 @@ export const getRevenueSummary = async (filters: SummaryFilterDto, actor?: Summa
   });
   const total = await db.revenueTransaction.count({ where });
 
-  return { 
-    data: revenue.map((r: any) => ({ ...r, createdBy: r.user })), 
-    pagination: { total, page, limit, totalPages: Math.ceil(total / limit) } 
+  return {
+    data: revenue.map((r: any) => ({ ...r, createdBy: r.user })),
+    pagination: { total, page, limit, totalPages: Math.ceil(total / limit) }
   };
 };
 
@@ -498,9 +513,9 @@ export const getStageMovementsSummary = async (filters: SummaryFilterDto, actor?
   });
   const total = await db.leadStageHistory.count({ where });
 
-  return { 
-    data: movements.map((m: any) => ({ ...m, createdAt: m.changedAt, fromStage: { name: m.fromStageName }, toStage: { name: m.toStageName } })), 
-    pagination: { total, page, limit, totalPages: Math.ceil(total / limit) } 
+  return {
+    data: movements.map((m: any) => ({ ...m, createdAt: m.changedAt, fromStage: { name: m.fromStageName }, toStage: { name: m.toStageName } })),
+    pagination: { total, page, limit, totalPages: Math.ceil(total / limit) }
   };
 };
 
@@ -520,9 +535,9 @@ const enrichAttendanceSummaryRecords = async (records: any[], timeZone: string) 
   const approvers =
     approverIds.length > 0
       ? await prisma.user.findMany({
-          where: { id: { in: approverIds } },
-          select: { id: true, name: true },
-        })
+        where: { id: { in: approverIds } },
+        select: { id: true, name: true },
+      })
       : [];
   const approverMap = new Map(approvers.map((a) => [a.id, a.name]));
 
@@ -673,9 +688,9 @@ export const getExtensionsSummary = async (filters: SummaryFilterDto, actor?: Su
   });
   const total = await db.leadActivity.count({ where });
 
-  return { 
-    data: extensions.map((act: any) => ({ ...act, activityType: act.action, createdBy: act.performedBy })), 
-    pagination: { total, page, limit, totalPages: Math.ceil(total / limit) } 
+  return {
+    data: extensions.map((act: any) => ({ ...act, activityType: act.action, createdBy: act.performedBy })),
+    pagination: { total, page, limit, totalPages: Math.ceil(total / limit) }
   };
 };
 
@@ -724,9 +739,9 @@ export const getAuditSummary = async (filters: SummaryFilterDto, actor?: Summary
   });
   const total = await db.leadActivity.count({ where });
 
-  return { 
-    data: audits.map((act: any) => ({ ...act, activityType: act.action, createdBy: act.performedBy })), 
-    pagination: { total, page, limit, totalPages: Math.ceil(total / limit) } 
+  return {
+    data: audits.map((act: any) => ({ ...act, activityType: act.action, createdBy: act.performedBy })),
+    pagination: { total, page, limit, totalPages: Math.ceil(total / limit) }
   };
 };
 
@@ -752,9 +767,9 @@ export const getLeadUpdates = async (filters: SummaryFilterDto, actor?: SummaryA
   });
   const total = await db.leadActivity.count({ where });
 
-  return { 
-    data: updates.map((act: any) => ({ ...act, activityType: act.action, createdBy: act.performedBy })), 
-    pagination: { total, page, limit, totalPages: Math.ceil(total / limit) } 
+  return {
+    data: updates.map((act: any) => ({ ...act, activityType: act.action, createdBy: act.performedBy })),
+    pagination: { total, page, limit, totalPages: Math.ceil(total / limit) }
   };
 };
 
