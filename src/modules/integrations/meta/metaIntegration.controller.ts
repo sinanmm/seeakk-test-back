@@ -254,7 +254,15 @@ export const fetchPageLeadForms = async (req: Request, res: Response, next: Next
     const pageConnectionId = Array.isArray(req.params.pageConnectionId) ? req.params.pageConnectionId[0] : String(req.params.pageConnectionId || '');
     const data = await metaService.fetchPageLeadFormsFromMeta(workspaceId, pageConnectionId);
     return res.json({ success: true, data });
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.errorCode) {
+      return res.status(error.statusCode || 502).json({
+        success: false,
+        errorCode: error.errorCode,
+        message: error.message,
+        details: error.details,
+      });
+    }
     next(error);
   }
 };
@@ -266,7 +274,15 @@ export const fetchFormFields = async (req: Request, res: Response, next: NextFun
     const metaFormId = Array.isArray(req.params.metaFormId) ? req.params.metaFormId[0] : String(req.params.metaFormId || '');
     const data = await metaService.fetchFormFieldsFromMeta(workspaceId, pageConnectionId, metaFormId);
     return res.json({ success: true, data });
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.errorCode) {
+      return res.status(error.statusCode || 502).json({
+        success: false,
+        errorCode: error.errorCode,
+        message: error.message,
+        details: error.details,
+      });
+    }
     next(error);
   }
 };

@@ -1,10 +1,17 @@
 import assert from 'assert';
 import crypto from 'crypto';
+import prisma from '../config/prisma';
+import { encryptToken } from '../utils/encryption';
 import {
+  createAutomation,
+  fetchFormFieldsFromMeta,
+  fetchPageLeadFormsFromMeta,
   getGraphApiVersion,
+  getMetaAuthUrl,
   handleWebhookVerification,
   parseAndVerifyMetaSignedRequest,
 } from '../modules/integrations/meta/metaIntegration.service';
+import { fetchPageLeadForms as fetchPageLeadFormsController } from '../modules/integrations/meta/metaIntegration.controller';
 
 export const runMetaIntegrationTests = (): void => {
   console.log('--- Running Meta Ads Integration Unit Tests ---');
@@ -174,7 +181,221 @@ export const runMetaIntegrationTests = (): void => {
   assert.deepStrictEqual(classifyImportError(networkError), { status: 'FAILED_RETRYABLE', errorCode: 'IMPORT_ERROR' });
   console.log('✔ Duplicate vs retryable error classification test passed');
 
-  console.log('✅ All Meta Ads Integration Unit Tests Passed Successfully!\n');
+  console.log('✅ Core Meta Ads Integration Unit Tests Passed! Running async discovery tests...');
+};
+
+const runLeadFormsDiscoveryTests = async (): Promise<void> => {
+  const db = prisma as any;
+  const origPageFindFirst = db.metaPageConnection.findFirst;
+  const origPageUpdate = db.metaPageConnection.update;
+  const origLeadSourceFindFirst = db.leadSource.findFirst;
+  const origMetaLeadFormCreate = db.metaLeadForm.create;
+  const origMetaFieldMappingCreateMany = db.metaFieldMapping.createMany;
+  const origFetch = global.fetch;
+  const origAppId = process.env.META_APP_ID;
+
+  try {
+    process.env.META_APP_ID = 'test-app-id-123';
+    const authUrl = getMetaAuthUrl('ws-meta-1', 'usr-1');
+    assert.ok(authUrl.includes('leads_retrieval'));
+    assert.ok(authUrl.includes('pages_manage_ads'));
+    assert.ok(authUrl.includes('pages_manage_metadata'));
+    assert.ok(authUrl.includes('pages_show_list'));
+    console.log('✔ Meta OAuth URL scopes include leads_retrieval + pages_manage_ads');
+
+    const encryptedPageToken = encryptToken('EAAB_test_page_token_never_logged');
+    db.metaPageConnection.findFirst = async ({ where }: any) => {
+      if (where?.id === 'page-conn-1' && where?.workspaceId === 'ws-meta-1') {
+        return {
+          id: 'page-conn-1',
+          workspaceId: 'ws-meta-1',
+          metaPageId: '9876543210',
+          pageName: 'Seeakk Real Estate Page',
+          pageAccessTokenEncrypted: encryptedPageToken,
+          subscribedToLeadgen: true,
+        };
+      }
+      return null;
+    };
+
+    // A) Paginated Graph API form discovery returns all non-deleted forms & filters only DELETED
+    let calledUrls: string[] = [];
+    global.fetch = (async (url: any) => {
+      const urlStr = String(url);
+      calledUrls.push(urlStr);
+      assert.ok(urlStr.includes('EAAB_test_page_token_never_logged'), 'Must use decrypted Page access token');
+      if (urlStr.includes('/leadgen_forms') && !urlStr.includes('after=cursor_2')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [
+              { id: 'form-101', name: 'Kochi Villa Leads', status: 'ACTIVE', created_time: '2026-12-01T10:00:00Z' },
+              { id: 'form-deleted', name: 'Old Deleted Form', status: 'DELETED' },
+            ],
+            paging: {
+              next: 'https://graph.facebook.com/v21.0/9876543210/leadgen_forms?after=cursor_2&access_token=EAAB_test_page_token_never_logged',
+            },
+          }),
+        } as any;
+      }
+      if (urlStr.includes('after=cursor_2')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [
+              { id: 'form-102', name: 'Paused Winter Offer', status: 'PAUSED', created_time: '2026-11-20T10:00:00Z' },
+            ],
+          }),
+        } as any;
+      }
+      if (urlStr.includes('/form-101')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: 'form-101',
+            name: 'Kochi Villa Leads',
+            questions: [
+              { key: 'full_name', label: 'Full Name', type: 'FULL_NAME' },
+              { key: 'phone_number', label: 'Phone', type: 'PHONE' },
+              { key: 'custom_budget', label: 'Budget Range', type: 'CUSTOM' },
+            ],
+          }),
+        } as any;
+      }
+      throw new Error(`Unexpected URL in test: ${urlStr}`);
+    }) as any;
+
+    const forms = await fetchPageLeadFormsFromMeta('ws-meta-1', 'page-conn-1');
+    assert.strictEqual(forms.length, 2, 'Must return both ACTIVE and PAUSED paginated forms across pages');
+    assert.strictEqual(forms[0].metaFormId, 'form-101');
+    assert.strictEqual(forms[1].metaFormId, 'form-102');
+    assert.ok(calledUrls.some((u) => u.includes('/9876543210/leadgen_forms')));
+    console.log('✔ Paginated Meta leadgen_forms discovery returned real ACTIVE & PAUSED forms');
+
+    // B) Sub-field error (#100 on nested questions) falls back cleanly to lightweight fields and still returns forms
+    let attempt = 0;
+    global.fetch = (async (url: any) => {
+      attempt += 1;
+      const urlStr = String(url);
+      if (attempt === 1 && urlStr.includes('questions')) {
+        return {
+          ok: false,
+          status: 400,
+          json: async () => ({ error: { code: 100, message: 'Unsupported get request on questions field' } }),
+        } as any;
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [{ id: 'form-201', name: 'Fallback Lead Form', status: 'ACTIVE' }],
+        }),
+      } as any;
+    }) as any;
+
+    const fallbackForms = await fetchPageLeadFormsFromMeta('ws-meta-1', 'page-conn-1');
+    assert.strictEqual(fallbackForms.length, 1);
+    assert.strictEqual(fallbackForms[0].metaFormId, 'form-201');
+    console.log('✔ Meta leadgen_forms sub-field error fallback succeeded');
+
+    // C) Permission error (#200 Requires pages_manage_ads) throws explicit 403 META_INSUFFICIENT_PERMISSIONS via controller
+    global.fetch = (async () => ({
+      ok: false,
+      status: 403,
+      json: async () => ({
+        error: {
+          code: 200,
+          type: 'OAuthException',
+          message: '(#200) Requires pages_manage_ads permission to manage the object',
+        },
+      }),
+    })) as any;
+
+    let ctrlStatus = 0;
+    let ctrlJson: any = null;
+    await fetchPageLeadFormsController(
+      {
+        user: { id: 'u1', workspaceId: 'ws-meta-1' },
+        params: { pageConnectionId: 'page-conn-1' },
+      } as any,
+      {
+        status(code: number) {
+          ctrlStatus = code;
+          return this;
+        },
+        json(body: any) {
+          ctrlJson = body;
+          return this;
+        },
+      } as any,
+      (() => {}) as any,
+    );
+    assert.strictEqual(ctrlStatus, 403);
+    assert.strictEqual(ctrlJson?.success, false);
+    assert.strictEqual(ctrlJson?.errorCode, 'META_INSUFFICIENT_PERMISSIONS');
+    console.log('✔ Meta permission error (#200) surfaced as 403 META_INSUFFICIENT_PERMISSIONS instead of empty []');
+
+    // D) Genuine empty Page returns [] cleanly
+    global.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ data: [] }),
+    })) as any;
+    const emptyForms = await fetchPageLeadFormsFromMeta('ws-meta-1', 'page-conn-1');
+    assert.deepStrictEqual(emptyForms, []);
+    console.log('✔ Genuine empty Page returns []');
+
+    // E) Form question retrieval + creating automation persists metaFormId cleanly
+    global.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        id: 'form-101',
+        questions: [
+          { key: 'full_name', label: 'Full Name', type: 'FULL_NAME' },
+          { key: 'custom_budget', label: 'Budget Range', type: 'CUSTOM' },
+        ],
+      }),
+    })) as any;
+    const questions = await fetchFormFieldsFromMeta('ws-meta-1', 'page-conn-1', 'form-101');
+    assert.strictEqual(questions.length, 2);
+    assert.strictEqual(questions[1].key, 'custom_budget');
+
+    let persistedForm: any = null;
+    db.leadSource.findFirst = async () => ({ id: 'src-meta' });
+    db.metaLeadForm.create = async ({ data }: any) => {
+      persistedForm = { id: 'auto-1', ...data };
+      return persistedForm;
+    };
+    db.metaFieldMapping.createMany = async () => ({ count: 1 });
+    db.metaPageConnection.update = async () => ({});
+
+    const createdAuto = await createAutomation('ws-meta-1', {
+      name: 'Kochi Campaign',
+      metaPageConnectionId: 'page-conn-1',
+      metaFormId: 'form-101',
+      formName: 'Kochi Villa Leads',
+      assignmentType: 'UNASSIGNED',
+      fieldMappings: [{ metaFieldName: 'full_name', seeakkFieldKey: 'name' }],
+    });
+    assert.strictEqual(createdAuto.metaFormId, 'form-101');
+    console.log('✔ Selecting form questions + persisting metaFormId verified');
+  } finally {
+    db.metaPageConnection.findFirst = origPageFindFirst;
+    db.metaPageConnection.update = origPageUpdate;
+    db.leadSource.findFirst = origLeadSourceFindFirst;
+    db.metaLeadForm.create = origMetaLeadFormCreate;
+    db.metaFieldMapping.createMany = origMetaFieldMappingCreateMany;
+    global.fetch = origFetch;
+    process.env.META_APP_ID = origAppId;
+  }
 };
 
 runMetaIntegrationTests();
+runLeadFormsDiscoveryTests().catch((err) => {
+  console.error('❌ Meta Lead Forms Discovery Test Failed:', err);
+  process.exit(1);
+});

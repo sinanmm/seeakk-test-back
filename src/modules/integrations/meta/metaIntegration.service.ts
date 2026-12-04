@@ -38,7 +38,8 @@ export const getMetaAuthUrl = (workspaceId: string, userId: string): string => {
   const hmac = crypto.createHmac('sha256', META_APP_SECRET || 'seeakk-meta-secret').update(stateData).digest('hex');
   const state = Buffer.from(JSON.stringify({ data: stateData, hmac })).toString('base64url');
 
-  const scope = 'pages_show_list,pages_read_engagement,leads_retrieval,pages_manage_metadata';
+  const defaultScopes = 'pages_show_list,pages_read_engagement,leads_retrieval,pages_manage_metadata,pages_manage_ads';
+  const scope = process.env.META_OAUTH_SCOPES?.trim() || defaultScopes;
 
   return `https://www.facebook.com/${getGraphApiVersion()}/dialog/oauth?client_id=${encodeURIComponent(
     META_APP_ID,
@@ -185,46 +186,71 @@ export const handleMetaOAuthCallback = async (
     metaConnectionId = newConn.id;
   }
 
-  // 5. Fetch User Pages & Page Access Tokens
-  const pagesRes = await fetch(
-    `https://graph.facebook.com/${version}/me/accounts?fields=id,name,access_token&access_token=${encodeURIComponent(
-      userAccessToken,
-    )}`,
-  );
-  const pagesData = (await pagesRes.json()) as any;
+  // 5. Fetch User Pages & Page Access Tokens (with pagination)
+  const collectedPages: any[] = [];
+  let nextPagesUrl: string | null = `https://graph.facebook.com/${version}/me/accounts?fields=id,name,access_token,tasks&limit=100&access_token=${encodeURIComponent(
+    userAccessToken,
+  )}`;
+  let pageLoops = 0;
 
-  if (pagesData.data && Array.isArray(pagesData.data)) {
-    for (const page of pagesData.data) {
-      const encryptedPageToken = encryptToken(page.access_token);
-      const isSubscribed = await subscribePageToLeadgen(page.id, page.access_token);
+  while (nextPagesUrl && pageLoops < 5) {
+    pageLoops += 1;
+    const pagesRes = await fetch(nextPagesUrl);
+    const pagesData = (await pagesRes.json()) as any;
 
-      const existingPage = await (prisma as any).metaPageConnection.findFirst({
-        where: { workspaceId, metaPageId: page.id },
+    if (!pagesRes.ok || pagesData?.error) {
+      logger.warn('[MetaIntegration] Failed fetching /me/accounts page batch', {
+        code: pagesData?.error?.code,
+        type: pagesData?.error?.type,
+        message: pagesData?.error?.message,
       });
+      break;
+    }
 
-      if (existingPage) {
-        await (prisma as any).metaPageConnection.update({
-          where: { id: existingPage.id },
-          data: {
-            pageName: page.name,
-            pageAccessTokenEncrypted: encryptedPageToken,
-            status: 'ACTIVE',
-            subscribedToLeadgen: isSubscribed,
-          },
-        });
-      } else {
-        await (prisma as any).metaPageConnection.create({
-          data: {
-            workspaceId,
-            metaConnectionId,
-            metaPageId: page.id,
-            pageName: page.name,
-            pageAccessTokenEncrypted: encryptedPageToken,
-            status: 'ACTIVE',
-            subscribedToLeadgen: isSubscribed,
-          },
-        });
-      }
+    if (Array.isArray(pagesData?.data)) {
+      collectedPages.push(...pagesData.data);
+    }
+    nextPagesUrl = typeof pagesData?.paging?.next === 'string' ? pagesData.paging.next : null;
+  }
+
+  for (const page of collectedPages) {
+    if (!page?.id || !page?.access_token) {
+      logger.warn('[MetaIntegration] Skipping page without valid page access token', {
+        pageId: page?.id,
+        tasks: Array.isArray(page?.tasks) ? page.tasks : undefined,
+      });
+      continue;
+    }
+
+    const encryptedPageToken = encryptToken(page.access_token);
+    const isSubscribed = await subscribePageToLeadgen(page.id, page.access_token);
+
+    const existingPage = await (prisma as any).metaPageConnection.findFirst({
+      where: { workspaceId, metaPageId: page.id },
+    });
+
+    if (existingPage) {
+      await (prisma as any).metaPageConnection.update({
+        where: { id: existingPage.id },
+        data: {
+          pageName: page.name,
+          pageAccessTokenEncrypted: encryptedPageToken,
+          status: 'ACTIVE',
+          subscribedToLeadgen: isSubscribed,
+        },
+      });
+    } else {
+      await (prisma as any).metaPageConnection.create({
+        data: {
+          workspaceId,
+          metaConnectionId,
+          metaPageId: page.id,
+          pageName: page.name,
+          pageAccessTokenEncrypted: encryptedPageToken,
+          status: 'ACTIVE',
+          subscribedToLeadgen: isSubscribed,
+        },
+      });
     }
   }
 
@@ -446,63 +472,206 @@ export const getMetaPagesForConnection = async (workspaceId: string, metaConnect
   return pages;
 };
 
+const buildMetaApiError = (
+  metaError: any,
+  httpStatus?: number,
+  fallbackMessage = 'Failed to load forms from Meta Graph API.',
+): Error & { statusCode: number; errorCode: string; details?: any } => {
+  const code = Number(metaError?.code);
+  const subcode = Number(metaError?.error_subcode);
+  const rawMessage = String(metaError?.message || '');
+  const type = String(metaError?.type || '');
+
+  const isTokenError =
+    code === 190 ||
+    type === 'OAuthException' && [458, 460, 463, 467].includes(subcode) ||
+    /access token|session has expired|error validating access token/i.test(rawMessage);
+
+  const isPermissionError =
+    [10, 200, 283, 299].includes(code) ||
+    httpStatus === 403 ||
+    /permission|leads_retrieval|pages_manage_ads|leads access|capability|not authorized|requires/i.test(rawMessage);
+
+  if (isTokenError) {
+    const err: any = new Error('Insufficient permissions or expired Meta token. Please reconnect your Meta account.');
+    err.statusCode = 401;
+    err.errorCode = 'META_TOKEN_INVALID';
+    err.details = { metaCode: code || undefined, metaSubcode: subcode || undefined };
+    return err;
+  }
+
+  if (isPermissionError) {
+    const err: any = new Error(
+      'Insufficient permissions to retrieve forms. Verify leads_retrieval, pages_manage_ads, Page tasks, and Meta Leads Access Manager permissions.',
+    );
+    err.statusCode = 403;
+    err.errorCode = 'META_INSUFFICIENT_PERMISSIONS';
+    err.details = { metaCode: code || undefined, metaSubcode: subcode || undefined };
+    return err;
+  }
+
+  const err: any = new Error(fallbackMessage);
+  err.statusCode = 502;
+  err.errorCode = 'META_API_ERROR';
+  err.details = { metaCode: code || undefined, metaSubcode: subcode || undefined };
+  return err;
+};
+
+export const normalizeMetaLeadFormsPayload = (liveForms: any[]): any[] => {
+  const seen = new Set<string>();
+  const normalized: any[] = [];
+  for (const f of Array.isArray(liveForms) ? liveForms : []) {
+    if (!f || !f.id) continue;
+    const idStr = String(f.id);
+    if (seen.has(idStr)) continue;
+    seen.add(idStr);
+
+    const status = String(f.status || 'ACTIVE').toUpperCase();
+    if (status === 'DELETED') continue;
+
+    normalized.push({
+      id: idStr,
+      metaFormId: idStr,
+      name: f.name || 'Unnamed Form',
+      status,
+      createdTime: f.created_time,
+      questions: Array.isArray(f.questions) ? f.questions : [],
+    });
+  }
+  return normalized;
+};
+
+const fetchLeadgenFormsEdge = async (
+  pageId: string,
+  pageAccessToken: string,
+  fields: string,
+): Promise<{ ok: boolean; status: number; forms: any[]; error?: any }> => {
+  const collected: any[] = [];
+  let nextUrl: string | null = `https://graph.facebook.com/${getGraphApiVersion()}/${encodeURIComponent(
+    pageId,
+  )}/leadgen_forms?fields=${encodeURIComponent(fields)}&limit=100&access_token=${encodeURIComponent(pageAccessToken)}`;
+  let pageCount = 0;
+
+  while (nextUrl && pageCount < 10) {
+    pageCount += 1;
+    const res = await fetch(nextUrl);
+    let data: any = null;
+    try {
+      data = await res.json();
+    } catch {
+      return {
+        ok: false,
+        status: res.status,
+        forms: [],
+        error: { message: 'Invalid JSON response from Meta Graph API.' },
+      };
+    }
+
+    if (!res.ok || data?.error) {
+      return {
+        ok: false,
+        status: res.status,
+        forms: [],
+        error: data?.error || { message: `HTTP ${res.status}` },
+      };
+    }
+
+    if (Array.isArray(data?.data)) {
+      collected.push(...data.data);
+    }
+    nextUrl = typeof data?.paging?.next === 'string' ? data.paging.next : null;
+  }
+
+  return { ok: true, status: 200, forms: collected };
+};
+
 export const fetchPageLeadFormsFromMeta = async (workspaceId: string, pageConnectionId: string): Promise<any[]> => {
   const pageConn = await (prisma as any).metaPageConnection.findFirst({
     where: { id: pageConnectionId, workspaceId },
   });
 
   if (!pageConn) {
-    throw new Error('Facebook Page connection not found.');
+    const err: any = new Error('Facebook Page connection not found.');
+    err.statusCode = 404;
+    err.errorCode = 'META_PAGE_NOT_FOUND';
+    throw err;
   }
 
   const pageAccessTokenEncrypted = pageConn.pageAccessTokenEncrypted;
   const pageAccessToken = pageAccessTokenEncrypted ? decryptToken(pageAccessTokenEncrypted) : null;
 
   if (!pageAccessToken) {
-    throw new Error('Page access token unavailable or invalid.');
+    const err: any = new Error('Insufficient permissions or expired Page access token. Please reconnect your Meta account.');
+    err.statusCode = 401;
+    err.errorCode = 'META_TOKEN_INVALID';
+    throw err;
   }
 
+  let primaryResult: { ok: boolean; status: number; forms: any[]; error?: any };
   try {
-    const url = `https://graph.facebook.com/${getGraphApiVersion()}/${pageConn.metaPageId}/leadgen_forms?fields=id,name,status,created_time,questions&access_token=${encodeURIComponent(
+    primaryResult = await fetchLeadgenFormsEdge(
+      pageConn.metaPageId,
       pageAccessToken,
-    )}`;
-    const res = await fetch(url);
-    const data = (await res.json()) as any;
-
-    if (!res.ok || data.error) {
-      logger.warn('[MetaIntegration] Graph API leadgen_forms fetch failed', { error: data.error });
-      const savedForms = await (prisma as any).metaLeadForm.findMany({
-        where: { workspaceId, metaPageConnectionId: pageConnectionId },
-      });
-      return savedForms.map((f: any) => ({
-        id: f.metaFormId,
-        metaFormId: f.metaFormId,
-        name: f.formName,
-        status: 'ACTIVE',
-      }));
-    }
-
-    const liveForms = data.data || [];
-    return liveForms.map((f: any) => ({
-      id: f.id,
-      metaFormId: f.id,
-      name: f.name || 'Unnamed Form',
-      status: f.status || 'ACTIVE',
-      createdTime: f.created_time,
-      questions: f.questions || [],
-    }));
+      'id,name,status,created_time,questions',
+    );
   } catch (err: any) {
-    logger.error('[MetaIntegration] Error fetching lead forms from Meta Graph API', { error: err.message });
-    const savedForms = await (prisma as any).metaLeadForm.findMany({
-      where: { workspaceId, metaPageConnectionId: pageConnectionId },
+    logger.error('[MetaIntegration] Network error fetching leadgen_forms from Meta Graph API', {
+      pageConnectionId,
+      metaPageId: pageConn.metaPageId,
+      message: err?.message,
     });
-    return savedForms.map((f: any) => ({
-      id: f.metaFormId,
-      metaFormId: f.metaFormId,
-      name: f.formName,
-      status: 'ACTIVE',
-    }));
+    throw buildMetaApiError(null, 502, 'Failed to load forms from Meta Graph API.');
   }
+
+  if (primaryResult.ok) {
+    return normalizeMetaLeadFormsPayload(primaryResult.forms);
+  }
+
+  // Fallback without inline questions field expansion in case sub-field expansion fails (#100/#200)
+  const primaryErrCode = Number(primaryResult.error?.code);
+  if (primaryErrCode === 100 || primaryErrCode === 200 || primaryErrCode === 10) {
+    try {
+      const fallbackResult = await fetchLeadgenFormsEdge(
+        pageConn.metaPageId,
+        pageAccessToken,
+        'id,name,status,created_time',
+      );
+      if (fallbackResult.ok) {
+        return normalizeMetaLeadFormsPayload(fallbackResult.forms);
+      }
+      logger.warn('[MetaIntegration] Graph API leadgen_forms fallback fetch failed', {
+        pageConnectionId,
+        metaPageId: pageConn.metaPageId,
+        status: fallbackResult.status,
+        code: fallbackResult.error?.code,
+        subcode: fallbackResult.error?.error_subcode,
+        type: fallbackResult.error?.type,
+        message: fallbackResult.error?.message,
+        fbtrace_id: fallbackResult.error?.fbtrace_id,
+      });
+      throw buildMetaApiError(fallbackResult.error, fallbackResult.status);
+    } catch (fallbackErr: any) {
+      if (fallbackErr?.errorCode) throw fallbackErr;
+      logger.error('[MetaIntegration] Network error on leadgen_forms fallback fetch', {
+        pageConnectionId,
+        metaPageId: pageConn.metaPageId,
+        message: fallbackErr?.message,
+      });
+      throw buildMetaApiError(null, 502, 'Failed to load forms from Meta Graph API.');
+    }
+  }
+
+  logger.warn('[MetaIntegration] Graph API leadgen_forms fetch failed', {
+    pageConnectionId,
+    metaPageId: pageConn.metaPageId,
+    status: primaryResult.status,
+    code: primaryResult.error?.code,
+    subcode: primaryResult.error?.error_subcode,
+    type: primaryResult.error?.type,
+    message: primaryResult.error?.message,
+    fbtrace_id: primaryResult.error?.fbtrace_id,
+  });
+  throw buildMetaApiError(primaryResult.error, primaryResult.status);
 };
 
 export const fetchFormFieldsFromMeta = async (
@@ -515,21 +684,40 @@ export const fetchFormFieldsFromMeta = async (
   });
 
   if (!pageConn) {
-    throw new Error('Facebook Page connection not found.');
+    const err: any = new Error('Facebook Page connection not found.');
+    err.statusCode = 404;
+    err.errorCode = 'META_PAGE_NOT_FOUND';
+    throw err;
   }
 
   const pageAccessToken = pageConn.pageAccessTokenEncrypted ? decryptToken(pageConn.pageAccessTokenEncrypted) : null;
 
   if (!pageAccessToken) {
-    throw new Error('Page access token unavailable.');
+    const err: any = new Error('Insufficient permissions or expired Page access token.');
+    err.statusCode = 401;
+    err.errorCode = 'META_TOKEN_INVALID';
+    throw err;
   }
 
   try {
-    const url = `https://graph.facebook.com/${getGraphApiVersion()}/${metaFormId}?fields=id,name,questions,qualifiers&access_token=${encodeURIComponent(
-      pageAccessToken,
-    )}`;
+    const url = `https://graph.facebook.com/${getGraphApiVersion()}/${encodeURIComponent(
+      metaFormId,
+    )}?fields=id,name,questions,qualifiers&access_token=${encodeURIComponent(pageAccessToken)}`;
     const res = await fetch(url);
     const data = (await res.json()) as any;
+
+    if (!res.ok || data?.error) {
+      logger.warn('[MetaIntegration] Graph API form questions fetch failed', {
+        pageConnectionId,
+        metaFormId,
+        status: res.status,
+        code: data?.error?.code,
+        subcode: data?.error?.error_subcode,
+        type: data?.error?.type,
+        message: data?.error?.message,
+      });
+      throw buildMetaApiError(data?.error, res.status, 'Failed to load form questions from Meta Graph API.');
+    }
 
     const fields: Array<{ key: string; label: string; type: string }> = [];
 
@@ -557,14 +745,13 @@ export const fetchFormFieldsFromMeta = async (
 
     return fields;
   } catch (err: any) {
-    logger.error('[MetaIntegration] Error fetching form fields from Graph API', { error: err.message });
-    return [
-      { key: 'full_name', label: 'Full Name', type: 'FULL_NAME' },
-      { key: 'phone_number', label: 'Phone Number', type: 'PHONE' },
-      { key: 'email', label: 'Email Address', type: 'EMAIL' },
-      { key: 'budget', label: 'Budget / Amount', type: 'NUMBER' },
-      { key: 'requirement', label: 'Requirement / Notes', type: 'TEXT' },
-    ];
+    if (err?.errorCode) throw err;
+    logger.error('[MetaIntegration] Error fetching form fields from Graph API', {
+      pageConnectionId,
+      metaFormId,
+      message: err?.message,
+    });
+    throw buildMetaApiError(null, 502, 'Failed to load form questions from Meta Graph API.');
   }
 };
 
