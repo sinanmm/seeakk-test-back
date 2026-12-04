@@ -1,6 +1,11 @@
 import prisma from '../../../config/prisma';
-import type { SummaryFilterDto } from './summaryReports.service';
-import { getWorkspaceTimeZone } from '../../../services/User/followupService';
+import {
+  getWorkspaceDateBounds,
+  resolveSummaryEffectiveUserFilter,
+  SummaryActor,
+  SummaryFilterDto,
+  WorkspaceDateBounds,
+} from './summaryReports.service';
 import moment from 'moment-timezone';
 
 const db = prisma as any;
@@ -12,44 +17,35 @@ const resolveDisplayName = (user?: { name?: string | null; username?: string | n
   return user.email || 'Unknown';
 };
 
-const getUserFilter = (userId?: string | string[]) => {
-  if (!userId) return undefined;
-  if (Array.isArray(userId) && userId.length > 0) return { in: userId };
-  if (typeof userId === 'string') return userId;
-  return undefined;
+const isWithinBounds = (value: Date | string | null | undefined, bounds?: WorkspaceDateBounds): boolean => {
+  if (!value) return false;
+  if (!bounds || (!bounds.gte && !bounds.lt)) return true;
+  const ts = value instanceof Date ? value.getTime() : new Date(value).getTime();
+  if (Number.isNaN(ts)) return false;
+  if (bounds.gte && ts < bounds.gte.getTime()) return false;
+  if (bounds.lt && ts >= bounds.lt.getTime()) return false;
+  return true;
 };
 
-const getUserFilterIds = (userId?: string | string[]): string[] | undefined => {
-  if (!userId) return undefined;
-  if (Array.isArray(userId)) return userId.filter(Boolean);
-  return userId ? [userId] : undefined;
+const toPrismaDateFilter = (bounds: WorkspaceDateBounds) => {
+  if (!bounds.gte && !bounds.lt) return undefined;
+  const filter: any = {};
+  if (bounds.gte) filter.gte = bounds.gte;
+  if (bounds.lt) filter.lt = bounds.lt;
+  return filter;
 };
 
-const getEffectiveUserFilter = async (filters: SummaryFilterDto) => {
-  const officeId = filters.officeId || filters.branchId;
-  const explicitUserIds = getUserFilterIds(filters.userId);
-  if (!officeId) return getUserFilter(filters.userId);
-
-  const officeUsers = await db.user.findMany({
-    where: { workspaceId: filters.workspaceId, officeId, deletedAt: null },
-    select: { id: true },
-  });
-  const officeUserIds = officeUsers.map((user: { id: string }) => user.id);
-  const scopedIds = explicitUserIds
-    ? explicitUserIds.filter((id) => officeUserIds.includes(id))
-    : officeUserIds;
-  return { in: scopedIds };
+const extractAllowedUserIds = (userFilter: any): Set<string> | null => {
+  if (!userFilter) return null;
+  if (typeof userFilter === 'string') return new Set([userFilter]);
+  if (Array.isArray(userFilter.in)) return new Set(userFilter.in);
+  return null;
 };
 
-const getScheduledDateFilter = async (workspaceId: string, startDate?: string, endDate?: string) => {
-  if (startDate && endDate) {
-    const tz = await getWorkspaceTimeZone(workspaceId);
-    return {
-      gte: moment.tz(startDate, tz).startOf('day').toDate(),
-      lte: moment.tz(endDate, tz).endOf('day').toDate(),
-    };
-  }
-  return undefined;
+const isActorIncluded = (actorId: string | null | undefined, allowedSet: Set<string> | null): boolean => {
+  if (!allowedSet) return true;
+  if (!actorId) return false;
+  return allowedSet.has(actorId);
 };
 
 const followUpReportInclude = {
@@ -76,11 +72,30 @@ const followUpReportInclude = {
   },
 };
 
-const buildFollowUpReportWhere = async (filters: SummaryFilterDto) => {
+const buildFollowUpReportContext = async (filters: SummaryFilterDto, actor?: SummaryActor) => {
+  const bounds = await getWorkspaceDateBounds(filters.workspaceId, filters.startDate, filters.endDate);
+  const dateFilter = toPrismaDateFilter(bounds);
+  const userFilter = await resolveSummaryEffectiveUserFilter(filters, actor);
+  const allowedUserSet = extractAllowedUserIds(userFilter);
+
   const where: any = { workspaceId: filters.workspaceId };
-  const dateFilter = await getScheduledDateFilter(filters.workspaceId, filters.startDate, filters.endDate);
-  
-  if (dateFilter) {
+
+  if (dateFilter && userFilter) {
+    where.OR = [
+      { userId: userFilter, scheduledAt: dateFilter },
+      { userId: userFilter, createdAt: dateFilter },
+      { userId: userFilter, completedAt: dateFilter },
+      { userId: userFilter, snoozedAt: dateFilter },
+      {
+        activityLogs: {
+          some: {
+            snoozedById: userFilter,
+            snoozedAt: dateFilter,
+          },
+        },
+      },
+    ];
+  } else if (dateFilter) {
     where.OR = [
       { scheduledAt: dateFilter },
       { createdAt: dateFilter },
@@ -94,12 +109,14 @@ const buildFollowUpReportWhere = async (filters: SummaryFilterDto) => {
         },
       },
     ];
+  } else if (userFilter) {
+    where.OR = [
+      { userId: userFilter },
+      { activityLogs: { some: { snoozedById: userFilter } } },
+    ];
   }
 
-  const userFilter = await getEffectiveUserFilter(filters);
-  if (userFilter) where.userId = userFilter;
-
-  return where;
+  return { where, bounds, dateFilter, userFilter, allowedUserSet };
 };
 
 export type FollowupNoteEntry = {
@@ -146,48 +163,76 @@ export type FollowupDetailReportItem = {
   timeline: FollowupTimelineEntry[];
 };
 
-const formatDateParts = (value: Date | string) => {
+const formatDateParts = (value: Date | string, timeZone = 'Asia/Kolkata') => {
   const date = value instanceof Date ? value : new Date(value);
+  const m = moment(date).tz(timeZone);
   return {
-    date: date.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' }),
-    time: date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true }),
+    date: m.isValid() ? m.format('DD/MM/YYYY') : date.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' }),
+    time: m.isValid() ? m.format('hh:mm A') : date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true }),
     iso: date.toISOString(),
   };
 };
 
-const mapExtensions = (record: any): FollowupExtensionEntry[] => {
+const mapExtensions = (
+  record: any,
+  bounds?: WorkspaceDateBounds,
+  allowedUserSet?: Set<string> | null,
+): FollowupExtensionEntry[] => {
+  const timeZone = bounds?.timeZone || 'Asia/Kolkata';
   const logs = Array.isArray(record.activityLogs) ? record.activityLogs : [];
-  const mapped = logs.map((log: any) => {
-    const parts = formatDateParts(log.snoozedAt);
-    return {
-      originalDate: formatDateParts(log.previousFollowupDate).date,
-      extendedTo: formatDateParts(log.newFollowupDate).date,
-      reason: log.extensionReasonName || null,
-      description: log.recentDescription || '',
-      extendedBy: resolveDisplayName(log.snoozedByUser),
-      extendedAt: parts.iso,
-    };
-  });
+  const mapped = logs
+    .filter(
+      (log: any) =>
+        isWithinBounds(log.snoozedAt, bounds) &&
+        isActorIncluded(log.snoozedById, allowedUserSet ?? null),
+    )
+    .map((log: any) => {
+      const parts = formatDateParts(log.snoozedAt, timeZone);
+      return {
+        originalDate: formatDateParts(log.previousFollowupDate, timeZone).date,
+        extendedTo: formatDateParts(log.newFollowupDate, timeZone).date,
+        reason: log.extensionReasonName || null,
+        description: log.recentDescription || '',
+        extendedBy: resolveDisplayName(log.snoozedByUser),
+        extendedAt: parts.iso,
+      };
+    });
 
-  if (mapped.length === 0 && record.previousFollowupDate && record.newFollowupDate) {
+  if (
+    logs.length === 0 &&
+    record.previousFollowupDate &&
+    record.newFollowupDate &&
+    record.snoozedAt &&
+    isWithinBounds(record.snoozedAt, bounds) &&
+    isActorIncluded(record.userId, allowedUserSet ?? null)
+  ) {
     mapped.push({
-      originalDate: formatDateParts(record.previousFollowupDate).date,
-      extendedTo: formatDateParts(record.newFollowupDate).date,
+      originalDate: formatDateParts(record.previousFollowupDate, timeZone).date,
+      extendedTo: formatDateParts(record.newFollowupDate, timeZone).date,
       reason: record.extensionReasonName || null,
       description: record.recentDescription || '',
       extendedBy: resolveDisplayName(record.user),
-      extendedAt: record.snoozedAt ? formatDateParts(record.snoozedAt).iso : formatDateParts(record.updatedAt).iso,
+      extendedAt: formatDateParts(record.snoozedAt, timeZone).iso,
     });
   }
 
   return mapped;
 };
 
-const mapNotes = (record: any): FollowupNoteEntry[] => {
+const mapNotes = (
+  record: any,
+  bounds?: WorkspaceDateBounds,
+  allowedUserSet?: Set<string> | null,
+): FollowupNoteEntry[] => {
+  const timeZone = bounds?.timeZone || 'Asia/Kolkata';
   const notes: FollowupNoteEntry[] = [];
 
-  if (record.description?.trim()) {
-    const parts = formatDateParts(record.createdAt);
+  if (
+    record.description?.trim() &&
+    isWithinBounds(record.createdAt, bounds) &&
+    isActorIncluded(record.userId, allowedUserSet ?? null)
+  ) {
+    const parts = formatDateParts(record.createdAt, timeZone);
     notes.push({
       noteNumber: notes.length + 1,
       date: parts.date,
@@ -200,7 +245,9 @@ const mapNotes = (record: any): FollowupNoteEntry[] => {
   const logs = Array.isArray(record.activityLogs) ? record.activityLogs : [];
   logs.forEach((log: any) => {
     if (!log.recentDescription?.trim()) return;
-    const parts = formatDateParts(log.snoozedAt);
+    if (!isWithinBounds(log.snoozedAt, bounds)) return;
+    if (!isActorIncluded(log.snoozedById, allowedUserSet ?? null)) return;
+    const parts = formatDateParts(log.snoozedAt, timeZone);
     notes.push({
       noteNumber: notes.length + 1,
       date: parts.date,
@@ -213,31 +260,39 @@ const mapNotes = (record: any): FollowupNoteEntry[] => {
   return notes;
 };
 
-const mapTimeline = (record: any): FollowupTimelineEntry[] => {
+const mapTimeline = (
+  record: any,
+  bounds?: WorkspaceDateBounds,
+  allowedUserSet?: Set<string> | null,
+): FollowupTimelineEntry[] => {
+  const timeZone = bounds?.timeZone || 'Asia/Kolkata';
   const events: Array<FollowupTimelineEntry & { sortMs: number }> = [];
 
-  const createdParts = formatDateParts(record.createdAt);
-  events.push({
-    sortMs: new Date(record.createdAt).getTime(),
-    date: createdParts.date,
-    time: createdParts.time,
-    event: 'Followup Created',
-  });
-
-  if (record.description?.trim()) {
-    const parts = formatDateParts(record.createdAt);
+  if (isWithinBounds(record.createdAt, bounds) && isActorIncluded(record.userId, allowedUserSet ?? null)) {
+    const createdParts = formatDateParts(record.createdAt, timeZone);
     events.push({
       sortMs: new Date(record.createdAt).getTime(),
-      date: parts.date,
-      time: parts.time,
-      event: 'Note Added',
-      detail: record.description.trim(),
+      date: createdParts.date,
+      time: createdParts.time,
+      event: 'Followup Created',
     });
+
+    if (record.description?.trim()) {
+      events.push({
+        sortMs: new Date(record.createdAt).getTime(),
+        date: createdParts.date,
+        time: createdParts.time,
+        event: 'Note Added',
+        detail: record.description.trim(),
+      });
+    }
   }
 
   const logs = Array.isArray(record.activityLogs) ? record.activityLogs : [];
   logs.forEach((log: any) => {
-    const parts = formatDateParts(log.snoozedAt);
+    if (!isWithinBounds(log.snoozedAt, bounds)) return;
+    if (!isActorIncluded(log.snoozedById, allowedUserSet ?? null)) return;
+    const parts = formatDateParts(log.snoozedAt, timeZone);
     if (log.recentDescription?.trim()) {
       events.push({
         sortMs: new Date(log.snoozedAt).getTime(),
@@ -261,9 +316,11 @@ const mapTimeline = (record: any): FollowupTimelineEntry[] => {
     logs.length === 0 &&
     record.previousFollowupDate &&
     record.newFollowupDate &&
-    record.snoozedAt
+    record.snoozedAt &&
+    isWithinBounds(record.snoozedAt, bounds) &&
+    isActorIncluded(record.userId, allowedUserSet ?? null)
   ) {
-    const parts = formatDateParts(record.snoozedAt);
+    const parts = formatDateParts(record.snoozedAt, timeZone);
     events.push({
       sortMs: new Date(record.snoozedAt).getTime(),
       date: parts.date,
@@ -274,8 +331,13 @@ const mapTimeline = (record: any): FollowupTimelineEntry[] => {
     });
   }
 
-  if (record.status === 'COMPLETED' && record.completedAt) {
-    const parts = formatDateParts(record.completedAt);
+  if (
+    record.status === 'COMPLETED' &&
+    record.completedAt &&
+    isWithinBounds(record.completedAt, bounds) &&
+    isActorIncluded(record.userId, allowedUserSet ?? null)
+  ) {
+    const parts = formatDateParts(record.completedAt, timeZone);
     events.push({
       sortMs: new Date(record.completedAt).getTime(),
       date: parts.date,
@@ -290,11 +352,16 @@ const mapTimeline = (record: any): FollowupTimelineEntry[] => {
     .map(({ sortMs: _sortMs, ...entry }) => entry);
 };
 
-const mapFollowUpDetail = (record: any): FollowupDetailReportItem => {
-  const notes = mapNotes(record);
-  const extensions = mapExtensions(record);
-  const createdParts = formatDateParts(record.createdAt);
-  const scheduledParts = formatDateParts(record.scheduledAt);
+const mapFollowUpDetail = (
+  record: any,
+  bounds?: WorkspaceDateBounds,
+  allowedUserSet?: Set<string> | null,
+): FollowupDetailReportItem => {
+  const timeZone = bounds?.timeZone || 'Asia/Kolkata';
+  const notes = mapNotes(record, bounds, allowedUserSet);
+  const extensions = mapExtensions(record, bounds, allowedUserSet);
+  const createdParts = formatDateParts(record.createdAt, timeZone);
+  const scheduledParts = formatDateParts(record.scheduledAt, timeZone);
 
   const detail: FollowupDetailReportItem = {
     id: record.id,
@@ -307,13 +374,18 @@ const mapFollowUpDetail = (record: any): FollowupDetailReportItem => {
     status: String(record.status || 'PENDING'),
     notes,
     extensions,
-    timeline: mapTimeline(record),
+    timeline: mapTimeline(record, bounds, allowedUserSet),
   };
 
-  if (record.status === 'COMPLETED' && record.completedAt) {
+  if (
+    record.status === 'COMPLETED' &&
+    record.completedAt &&
+    isWithinBounds(record.completedAt, bounds) &&
+    isActorIncluded(record.userId, allowedUserSet ?? null)
+  ) {
     detail.completion = {
       note: record.completionDescription?.trim() || '',
-      completedAt: formatDateParts(record.completedAt).iso,
+      completedAt: formatDateParts(record.completedAt, timeZone).iso,
       completedBy: resolveDisplayName(record.user),
     };
   }
@@ -321,10 +393,10 @@ const mapFollowUpDetail = (record: any): FollowupDetailReportItem => {
   return detail;
 };
 
-export const getFollowupsDetailReport = async (filters: SummaryFilterDto) => {
+export const getFollowupsDetailReport = async (filters: SummaryFilterDto, actor?: SummaryActor) => {
   const page = Number(filters.page) || 1;
   const limit = Number(filters.limit) || 20;
-  const where = await buildFollowUpReportWhere(filters);
+  const { where, bounds, allowedUserSet } = await buildFollowUpReportContext(filters, actor);
 
   const [total, records] = await Promise.all([
     db.followUp.count({ where }),
@@ -338,7 +410,7 @@ export const getFollowupsDetailReport = async (filters: SummaryFilterDto) => {
   ]);
 
   return {
-    data: records.map(mapFollowUpDetail),
+    data: records.map((record: any) => mapFollowUpDetail(record, bounds, allowedUserSet)),
     pagination: { total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) },
   };
 };
@@ -354,56 +426,128 @@ export type FollowupPerformanceItem = {
   completionRate: number;
 };
 
-export const getFollowupsPerformanceReport = async (filters: SummaryFilterDto): Promise<FollowupPerformanceItem[]> => {
-  const where = await buildFollowUpReportWhere(filters);
+export const getFollowupsPerformanceReport = async (
+  filters: SummaryFilterDto,
+  actor?: SummaryActor,
+): Promise<FollowupPerformanceItem[]> => {
+  const { bounds, dateFilter, userFilter } = await buildFollowUpReportContext(filters, actor);
 
-  const records = await db.followUp.findMany({
-    where,
-    select: {
-      id: true,
-      userId: true,
-      status: true,
-      isOverdue: true,
-      user: { select: { name: true, username: true, email: true } },
-      activityLogs: { select: { id: true }, take: 1 },
-      previousFollowupDate: true,
-      newFollowupDate: true,
-    },
-  });
+  // Query each authoritative follow-up metric strictly by its actual timestamp and actor
+  const scheduledWhere: any = {
+    workspaceId: filters.workspaceId,
+    ...(dateFilter ? { scheduledAt: dateFilter } : {}),
+    ...(userFilter ? { userId: userFilter } : {}),
+  };
+
+  const completedWhere: any = {
+    workspaceId: filters.workspaceId,
+    status: 'COMPLETED',
+    ...(dateFilter ? { completedAt: dateFilter } : {}),
+    ...(userFilter ? { userId: userFilter } : {}),
+  };
+
+  const extensionLogWhere: any = {
+    workspaceId: filters.workspaceId,
+    ...(dateFilter ? { snoozedAt: dateFilter } : {}),
+    ...(userFilter ? { snoozedById: userFilter } : {}),
+  };
+
+  const overdueBacklogWhere: any = {
+    workspaceId: filters.workspaceId,
+    status: 'PENDING',
+    isOverdue: true,
+    ...(bounds.lt ? { scheduledAt: { lt: bounds.lt } } : {}),
+    ...(userFilter ? { userId: userFilter } : {}),
+  };
+
+  const [scheduledRecords, completedRecords, extensionLogs, overdueRecords] = await Promise.all([
+    db.followUp.findMany({
+      where: scheduledWhere,
+      select: {
+        id: true,
+        userId: true,
+        status: true,
+        user: { select: { name: true, username: true, email: true } },
+      },
+    }),
+    db.followUp.findMany({
+      where: completedWhere,
+      select: {
+        id: true,
+        userId: true,
+        user: { select: { name: true, username: true, email: true } },
+      },
+    }),
+    db.followupActivityLog.findMany({
+      where: extensionLogWhere,
+      select: {
+        id: true,
+        snoozedById: true,
+        snoozedByUser: { select: { name: true, username: true, email: true } },
+      },
+    }),
+    db.followUp.findMany({
+      where: overdueBacklogWhere,
+      select: {
+        id: true,
+        userId: true,
+        user: { select: { name: true, username: true, email: true } },
+      },
+    }),
+  ]);
 
   const byUser = new Map<string, FollowupPerformanceItem>();
-
-  records.forEach((record: any) => {
-    const existing =
-      byUser.get(record.userId) ||
-      ({
-        userId: record.userId,
-        userName: resolveDisplayName(record.user),
+  const ensureUser = (uid: string, userObj?: any): FollowupPerformanceItem => {
+    let existing = byUser.get(uid);
+    if (!existing) {
+      existing = {
+        userId: uid,
+        userName: resolveDisplayName(userObj),
         assignedFollowups: 0,
         completedFollowups: 0,
         extendedFollowups: 0,
         missedFollowups: 0,
         overdueFollowups: 0,
         completionRate: 0,
-      } satisfies FollowupPerformanceItem);
-
-    existing.assignedFollowups += 1;
-    if (record.status === 'COMPLETED') existing.completedFollowups += 1;
-    if (record.status === 'MISSED') existing.missedFollowups += 1;
-    if (record.isOverdue && record.status === 'PENDING') existing.overdueFollowups += 1;
-    if ((record.activityLogs?.length || 0) > 0 || record.previousFollowupDate || record.newFollowupDate) {
-      existing.extendedFollowups += 1;
+      };
+      byUser.set(uid, existing);
     }
+    return existing;
+  };
 
-    existing.completionRate =
-      existing.assignedFollowups > 0
-        ? Math.round((existing.completedFollowups / existing.assignedFollowups) * 100)
-        : 0;
-
-    byUser.set(record.userId, existing);
+  scheduledRecords.forEach((record: any) => {
+    const entry = ensureUser(record.userId, record.user);
+    entry.assignedFollowups += 1;
+    if (record.status === 'MISSED') {
+      entry.missedFollowups += 1;
+    }
   });
 
-  return Array.from(byUser.values()).sort((a, b) => b.assignedFollowups - a.assignedFollowups);
+  completedRecords.forEach((record: any) => {
+    const entry = ensureUser(record.userId, record.user);
+    entry.completedFollowups += 1;
+  });
+
+  extensionLogs.forEach((log: any) => {
+    if (!log.snoozedById) return;
+    const entry = ensureUser(log.snoozedById, log.snoozedByUser);
+    entry.extendedFollowups += 1;
+  });
+
+  overdueRecords.forEach((record: any) => {
+    const entry = ensureUser(record.userId, record.user);
+    entry.overdueFollowups += 1;
+  });
+
+  const result = Array.from(byUser.values()).map((entry) => {
+    const denominator = entry.assignedFollowups > 0 ? entry.assignedFollowups : entry.completedFollowups;
+    return {
+      ...entry,
+      completionRate: denominator > 0 ? Math.min(100, Math.round((entry.completedFollowups / denominator) * 100)) : 0,
+    };
+  });
+
+  return result.sort((a, b) => b.assignedFollowups - a.assignedFollowups || b.completedFollowups - a.completedFollowups);
 };
 
 export type FollowupLatestNoteItem = {
@@ -414,13 +558,37 @@ export type FollowupLatestNoteItem = {
   addedBy: string;
 };
 
-export const getFollowupsLatestNotesReport = async (filters: SummaryFilterDto): Promise<FollowupLatestNoteItem[]> => {
-  const where = await buildFollowUpReportWhere(filters);
+export const getFollowupsLatestNotesReport = async (
+  filters: SummaryFilterDto,
+  actor?: SummaryActor,
+): Promise<FollowupLatestNoteItem[]> => {
+  const { bounds, dateFilter, userFilter, allowedUserSet } = await buildFollowUpReportContext(filters, actor);
+
+  // Narrow DB query to follow-ups that actually have a note/event within [bounds.gte, bounds.lt)
+  const noteWhere: any = { workspaceId: filters.workspaceId };
+  if (dateFilter && userFilter) {
+    noteWhere.OR = [
+      { userId: userFilter, createdAt: dateFilter },
+      { userId: userFilter, completedAt: dateFilter },
+      { activityLogs: { some: { snoozedById: userFilter, snoozedAt: dateFilter } } },
+    ];
+  } else if (dateFilter) {
+    noteWhere.OR = [
+      { createdAt: dateFilter },
+      { completedAt: dateFilter },
+      { activityLogs: { some: { snoozedAt: dateFilter } } },
+    ];
+  } else if (userFilter) {
+    noteWhere.OR = [
+      { userId: userFilter },
+      { activityLogs: { some: { snoozedById: userFilter } } },
+    ];
+  }
 
   const records = await db.followUp.findMany({
-    where,
+    where: noteWhere,
     include: followUpReportInclude,
-    orderBy: [{ scheduledAt: 'desc' }, { createdAt: 'desc' }],
+    orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
   });
 
   const latestByLead = new Map<string, FollowupLatestNoteItem>();
@@ -428,7 +596,11 @@ export const getFollowupsLatestNotesReport = async (filters: SummaryFilterDto): 
   records.forEach((record: any) => {
     const candidates: Array<{ text: string; at: Date; by: string }> = [];
 
-    if (record.description?.trim()) {
+    if (
+      record.description?.trim() &&
+      isWithinBounds(record.createdAt, bounds) &&
+      isActorIncluded(record.userId, allowedUserSet)
+    ) {
       candidates.push({
         text: record.description.trim(),
         at: new Date(record.createdAt),
@@ -436,7 +608,12 @@ export const getFollowupsLatestNotesReport = async (filters: SummaryFilterDto): 
       });
     }
 
-    if (record.completionDescription?.trim() && record.completedAt) {
+    if (
+      record.completionDescription?.trim() &&
+      record.completedAt &&
+      isWithinBounds(record.completedAt, bounds) &&
+      isActorIncluded(record.userId, allowedUserSet)
+    ) {
       candidates.push({
         text: record.completionDescription.trim(),
         at: new Date(record.completedAt),
@@ -444,16 +621,25 @@ export const getFollowupsLatestNotesReport = async (filters: SummaryFilterDto): 
       });
     }
 
-    if (record.recentDescription?.trim()) {
+    const activityLogs = Array.isArray(record.activityLogs) ? record.activityLogs : [];
+    if (
+      activityLogs.length === 0 &&
+      record.recentDescription?.trim() &&
+      record.snoozedAt &&
+      isWithinBounds(record.snoozedAt, bounds) &&
+      isActorIncluded(record.userId, allowedUserSet)
+    ) {
       candidates.push({
         text: record.recentDescription.trim(),
-        at: new Date(record.snoozedAt || record.updatedAt),
+        at: new Date(record.snoozedAt),
         by: resolveDisplayName(record.user),
       });
     }
 
-    (record.activityLogs || []).forEach((log: any) => {
+    activityLogs.forEach((log: any) => {
       if (!log.recentDescription?.trim()) return;
+      if (!isWithinBounds(log.snoozedAt, bounds)) return;
+      if (!isActorIncluded(log.snoozedById, allowedUserSet)) return;
       candidates.push({
         text: log.recentDescription.trim(),
         at: new Date(log.snoozedAt),

@@ -68,17 +68,63 @@ const getEffectiveUserFilter = async (filters: SummaryFilterDto) => {
   return { in: scopedIds };
 };
 
+export interface WorkspaceDateBounds {
+  gte?: Date;
+  lt?: Date;
+  startStr?: string;
+  endStr?: string;
+  timeZone: string;
+}
+
+const normalizeDateOnlyString = (dateInput?: string, timeZone = 'Asia/Kolkata'): string | undefined => {
+  if (!dateInput) return undefined;
+  const trimmed = String(dateInput).trim();
+  if (!trimmed) return undefined;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const m = moment.tz(trimmed, timeZone);
+  return m.isValid() ? m.format('YYYY-MM-DD') : trimmed.slice(0, 10);
+};
+
+export const getWorkspaceDateBounds = async (
+  workspaceId: string,
+  startDate?: string,
+  endDate?: string,
+): Promise<WorkspaceDateBounds> => {
+  const timeZone = await resolveWorkspaceTimezone(workspaceId);
+  const startStr = normalizeDateOnlyString(startDate, timeZone);
+  const endStr = normalizeDateOnlyString(endDate, timeZone);
+
+  const bounds: WorkspaceDateBounds = {
+    startStr,
+    endStr,
+    timeZone,
+  };
+
+  if (startStr) {
+    const startMoment = moment.tz(startStr, 'YYYY-MM-DD', true, timeZone);
+    if (startMoment.isValid()) {
+      bounds.gte = startMoment.startOf('day').toDate();
+    }
+  }
+  if (endStr) {
+    const endMoment = moment.tz(endStr, 'YYYY-MM-DD', true, timeZone);
+    if (endMoment.isValid()) {
+      bounds.lt = endMoment.add(1, 'day').startOf('day').toDate();
+    }
+  }
+
+  return bounds;
+};
+
 const getDateFilter = async (workspaceId: string, startDate?: string, endDate?: string) => {
   if (startDate || endDate) {
-    const tz = await getWorkspaceTimeZone(workspaceId);
+    const bounds = await getWorkspaceDateBounds(workspaceId, startDate, endDate);
     const filter: any = {};
-    if (startDate) {
-      filter.gte = moment.tz(startDate, tz).startOf('day').toDate();
+    if (bounds.gte) filter.gte = bounds.gte;
+    if (bounds.lt) filter.lt = bounds.lt;
+    if (filter.gte || filter.lt) {
+      return filter;
     }
-    if (endDate) {
-      filter.lte = moment.tz(endDate, tz).endOf('day').toDate();
-    }
-    return filter;
   }
   return undefined;
 };
@@ -261,6 +307,8 @@ export const resolveAttendanceEffectiveUserFilter = async (
   return { in: candidateIds };
 };
 
+export const resolveSummaryEffectiveUserFilter = resolveAttendanceEffectiveUserFilter;
+
 export const buildAttendanceSummaryWhere = async (
   filters: SummaryFilterDto,
   actor?: SummaryActor,
@@ -284,15 +332,15 @@ export const buildAttendanceSummaryWhere = async (
 };
 
 // Activity Timeline
-export const getTimeline = async (filters: SummaryFilterDto) => {
+export const getTimeline = async (filters: SummaryFilterDto, actor?: SummaryActor) => {
   const page = Number(filters.page) || 1;
   const limit = Number(filters.limit) || 20;
 
   const where: any = { workspaceId: filters.workspaceId };
   const dateFilter = await getDateFilter(filters.workspaceId, filters.startDate, filters.endDate);
   if (dateFilter) where.createdAt = dateFilter;
-  
-  const userFilter = await getEffectiveUserFilter(filters);
+
+  const userFilter = await resolveSummaryEffectiveUserFilter(filters, actor);
   if (userFilter) where.performedById = userFilter;
 
   const activities = await db.leadActivity.findMany({
@@ -314,17 +362,17 @@ export const getTimeline = async (filters: SummaryFilterDto) => {
   };
 };
 
-export const getOverviewCard = async (filters: SummaryFilterDto) => {
+export const getOverviewCard = async (filters: SummaryFilterDto, actor?: SummaryActor) => {
   const dateFilter = await getDateFilter(filters.workspaceId, filters.startDate, filters.endDate);
-  const userFilter = await getEffectiveUserFilter(filters);
+  const userFilter = await resolveSummaryEffectiveUserFilter(filters, actor);
 
   const leadWhere: any = { workspaceId: filters.workspaceId, deletedAt: null };
   if (dateFilter) leadWhere.createdAt = dateFilter;
   if (userFilter) leadWhere.createdById = userFilter;
 
-  const followupWhere: any = { workspaceId: filters.workspaceId, action: 'FOLLOWUP_COMPLETED' };
-  if (dateFilter) followupWhere.createdAt = dateFilter;
-  if (userFilter) followupWhere.performedById = userFilter;
+  const followupWhere: any = { workspaceId: filters.workspaceId, status: 'COMPLETED' };
+  if (dateFilter) followupWhere.completedAt = dateFilter;
+  if (userFilter) followupWhere.userId = userFilter;
 
   const revenueWhere: any = { workspaceId: filters.workspaceId };
   if (dateFilter) revenueWhere.createdAt = dateFilter;
@@ -332,7 +380,7 @@ export const getOverviewCard = async (filters: SummaryFilterDto) => {
 
   const [leadsCreated, followupsCompleted, revenueItems] = await Promise.all([
     db.lead.count({ where: leadWhere }),
-    db.leadActivity.count({ where: followupWhere }),
+    db.followUp.count({ where: followupWhere }),
     db.revenueTransaction.aggregate({
       where: revenueWhere,
       _sum: { amount: true },
@@ -343,18 +391,18 @@ export const getOverviewCard = async (filters: SummaryFilterDto) => {
     leadsCreated,
     followupsCompleted,
     revenueGenerated: revenueItems._sum.amount || 0,
-    aiInsight: `During this period, ${leadsCreated} leads were created, and ₹${revenueItems._sum.amount || 0} in revenue was recorded.`
+    aiInsight: `During this period, ${leadsCreated} leads were created, ${followupsCompleted} follow-ups completed, and ₹${revenueItems._sum.amount || 0} in revenue was recorded.`
   };
 };
 
-export const getLeadsSummary = async (filters: SummaryFilterDto) => {
+export const getLeadsSummary = async (filters: SummaryFilterDto, actor?: SummaryActor) => {
   const page = Number(filters.page) || 1;
   const limit = Number(filters.limit) || 20;
 
   const where: any = { workspaceId: filters.workspaceId, deletedAt: null };
   const dateFilter = await getDateFilter(filters.workspaceId, filters.startDate, filters.endDate);
   if (dateFilter) where.createdAt = dateFilter;
-  const userFilter = await getEffectiveUserFilter(filters);
+  const userFilter = await resolveSummaryEffectiveUserFilter(filters, actor);
   if (userFilter) where.createdById = userFilter;
 
   const leads = await db.lead.findMany({
@@ -373,14 +421,14 @@ export const getLeadsSummary = async (filters: SummaryFilterDto) => {
   return { data: leads, pagination: { total, page, limit, totalPages: Math.ceil(total / limit) } };
 };
 
-export const getFollowupsSummary = async (filters: SummaryFilterDto) => {
+export const getFollowupsSummary = async (filters: SummaryFilterDto, actor?: SummaryActor) => {
   const page = Number(filters.page) || 1;
   const limit = Number(filters.limit) || 20;
 
   const where: any = { workspaceId: filters.workspaceId, action: { contains: 'FOLLOWUP', mode: 'insensitive' } };
   const dateFilter = await getDateFilter(filters.workspaceId, filters.startDate, filters.endDate);
   if (dateFilter) where.createdAt = dateFilter;
-  const userFilter = await getEffectiveUserFilter(filters);
+  const userFilter = await resolveSummaryEffectiveUserFilter(filters, actor);
   if (userFilter) where.performedById = userFilter;
 
   const followups = await db.leadActivity.findMany({
@@ -401,14 +449,14 @@ export const getFollowupsSummary = async (filters: SummaryFilterDto) => {
   };
 };
 
-export const getRevenueSummary = async (filters: SummaryFilterDto) => {
+export const getRevenueSummary = async (filters: SummaryFilterDto, actor?: SummaryActor) => {
   const page = Number(filters.page) || 1;
   const limit = Number(filters.limit) || 20;
 
   const where: any = { workspaceId: filters.workspaceId };
   const dateFilter = await getDateFilter(filters.workspaceId, filters.startDate, filters.endDate);
   if (dateFilter) where.createdAt = dateFilter;
-  const userFilter = await getEffectiveUserFilter(filters);
+  const userFilter = await resolveSummaryEffectiveUserFilter(filters, actor);
   if (userFilter) where.userId = userFilter;
 
   const revenue = await db.revenueTransaction.findMany({
@@ -429,14 +477,14 @@ export const getRevenueSummary = async (filters: SummaryFilterDto) => {
   };
 };
 
-export const getStageMovementsSummary = async (filters: SummaryFilterDto) => {
+export const getStageMovementsSummary = async (filters: SummaryFilterDto, actor?: SummaryActor) => {
   const page = Number(filters.page) || 1;
   const limit = Number(filters.limit) || 20;
 
   const where: any = { workspaceId: filters.workspaceId };
   const dateFilter = await getDateFilter(filters.workspaceId, filters.startDate, filters.endDate);
   if (dateFilter) where.changedAt = dateFilter;
-  const userFilter = await getEffectiveUserFilter(filters);
+  const userFilter = await resolveSummaryEffectiveUserFilter(filters, actor);
   if (userFilter) where.changedById = userFilter;
 
   const movements = await db.leadStageHistory.findMany({
@@ -603,14 +651,14 @@ export const fetchAllAttendanceSummaryBatched = async (
   return { data: allRecords, total, timeZone };
 };
 
-export const getExtensionsSummary = async (filters: SummaryFilterDto) => {
+export const getExtensionsSummary = async (filters: SummaryFilterDto, actor?: SummaryActor) => {
   const page = Number(filters.page) || 1;
   const limit = Number(filters.limit) || 20;
 
   const where: any = { workspaceId: filters.workspaceId, action: 'FOLLOWUP_EXTENDED' };
   const dateFilter = await getDateFilter(filters.workspaceId, filters.startDate, filters.endDate);
   if (dateFilter) where.createdAt = dateFilter;
-  const userFilter = await getEffectiveUserFilter(filters);
+  const userFilter = await resolveSummaryEffectiveUserFilter(filters, actor);
   if (userFilter) where.performedById = userFilter;
 
   const extensions = await db.leadActivity.findMany({
@@ -631,12 +679,12 @@ export const getExtensionsSummary = async (filters: SummaryFilterDto) => {
   };
 };
 
-export const getTargetsSummary = async (filters: SummaryFilterDto) => {
+export const getTargetsSummary = async (filters: SummaryFilterDto, actor?: SummaryActor) => {
   const page = Number(filters.page) || 1;
   const limit = Number(filters.limit) || 20;
 
   const where: any = { workspaceId: filters.workspaceId };
-  const userFilter = await getEffectiveUserFilter(filters);
+  const userFilter = await resolveSummaryEffectiveUserFilter(filters, actor);
   if (userFilter) where.userId = userFilter;
 
   const targets = await db.targetAssignment.findMany({
@@ -654,14 +702,14 @@ export const getTargetsSummary = async (filters: SummaryFilterDto) => {
   return { data: targets, pagination: { total, page, limit, totalPages: Math.ceil(total / limit) } };
 };
 
-export const getAuditSummary = async (filters: SummaryFilterDto) => {
+export const getAuditSummary = async (filters: SummaryFilterDto, actor?: SummaryActor) => {
   const page = Number(filters.page) || 1;
   const limit = Number(filters.limit) || 20;
 
   const where: any = { workspaceId: filters.workspaceId };
   const dateFilter = await getDateFilter(filters.workspaceId, filters.startDate, filters.endDate);
   if (dateFilter) where.createdAt = dateFilter;
-  const userFilter = await getEffectiveUserFilter(filters);
+  const userFilter = await resolveSummaryEffectiveUserFilter(filters, actor);
   if (userFilter) where.performedById = userFilter;
 
   const audits = await db.leadActivity.findMany({
@@ -682,14 +730,14 @@ export const getAuditSummary = async (filters: SummaryFilterDto) => {
   };
 };
 
-export const getLeadUpdates = async (filters: SummaryFilterDto) => {
+export const getLeadUpdates = async (filters: SummaryFilterDto, actor?: SummaryActor) => {
   const page = Number(filters.page) || 1;
   const limit = Number(filters.limit) || 20;
 
   const where: any = { workspaceId: filters.workspaceId, action: 'LEAD_UPDATED' };
   const dateFilter = await getDateFilter(filters.workspaceId, filters.startDate, filters.endDate);
   if (dateFilter) where.createdAt = dateFilter;
-  const userFilter = await getEffectiveUserFilter(filters);
+  const userFilter = await resolveSummaryEffectiveUserFilter(filters, actor);
   if (userFilter) where.performedById = userFilter;
 
   const updates = await db.leadActivity.findMany({
@@ -710,15 +758,14 @@ export const getLeadUpdates = async (filters: SummaryFilterDto) => {
   };
 };
 
-export const getApprovalsSummary = async (filters: SummaryFilterDto) => {
+export const getApprovalsSummary = async (filters: SummaryFilterDto, actor?: SummaryActor) => {
   const page = Number(filters.page) || 1;
   const limit = Number(filters.limit) || 20;
 
   const where: any = { workspaceId: filters.workspaceId };
-  // Only use dateFilter if we can match requestedAt/approvedAt
   const dateFilter = await getDateFilter(filters.workspaceId, filters.startDate, filters.endDate);
   if (dateFilter) where.createdAt = dateFilter;
-  const userFilter = await getEffectiveUserFilter(filters);
+  const userFilter = await resolveSummaryEffectiveUserFilter(filters, actor);
   if (userFilter) where.requestedById = userFilter;
 
   // Assume LeadStageApproval is standard
@@ -738,14 +785,20 @@ export const getApprovalsSummary = async (filters: SummaryFilterDto) => {
   return { data: approvals, pagination: { total, page, limit, totalPages: Math.ceil(total / limit) } };
 };
 
-export const getCompanySummary = async (filters: SummaryFilterDto) => {
+export const getCompanySummary = async (filters: SummaryFilterDto, actor?: SummaryActor) => {
   const dateFilter = await getDateFilter(filters.workspaceId, filters.startDate, filters.endDate);
-  
+  const userFilter = await resolveSummaryEffectiveUserFilter(filters, actor);
+
   const leadWhere: any = { workspaceId: filters.workspaceId, deletedAt: null };
   if (dateFilter) leadWhere.createdAt = dateFilter;
+  if (userFilter) leadWhere.createdById = userFilter;
 
   const revenueWhere: any = { workspaceId: filters.workspaceId };
   if (dateFilter) revenueWhere.createdAt = dateFilter;
+  if (userFilter) revenueWhere.userId = userFilter;
+
+  const usersWhere: any = { workspaceId: filters.workspaceId, deletedAt: null };
+  if (userFilter) usersWhere.id = userFilter;
 
   // Group leads by User
   const leadsByUser = await db.lead.groupBy({
@@ -761,9 +814,9 @@ export const getCompanySummary = async (filters: SummaryFilterDto) => {
     _sum: { amount: true },
   });
 
-  // Fetch users details
+  // Fetch permitted users details
   const users = await db.user.findMany({
-    where: { workspaceId: filters.workspaceId },
+    where: usersWhere,
     select: { id: true, name: true, role: { select: { name: true } }, department: { select: { name: true } }, office: { select: { name: true } } },
   });
 

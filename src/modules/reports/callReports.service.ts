@@ -1,4 +1,6 @@
 import prisma from '../../config/prisma';
+import moment from 'moment-timezone';
+import { resolveWorkspaceTimezone } from '../../utils/timezoneContext';
 
 export interface CallReportFilters {
   startDate?: string;
@@ -17,7 +19,7 @@ export interface CallReportFilters {
   limit?: number;
 }
 
-export const parseDateFilter = (val: string | undefined, isEnd: boolean): Date | undefined => {
+export const parseDateFilter = (val: string | undefined, isEnd: boolean, timeZone?: string): Date | undefined => {
   if (!val) return undefined;
   const str = String(val).trim();
   if (!str) return undefined;
@@ -28,6 +30,12 @@ export const parseDateFilter = (val: string | undefined, isEnd: boolean): Date |
   }
 
   if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+    if (timeZone) {
+      const m = moment.tz(str, timeZone);
+      if (m.isValid()) {
+        return isEnd ? m.add(1, 'day').startOf('day').toDate() : m.startOf('day').toDate();
+      }
+    }
     const formatted = `${str}${isEnd ? 'T23:59:59.999Z' : 'T00:00:00.000Z'}`;
     const parsed = new Date(formatted);
     return Number.isNaN(parsed.getTime()) ? undefined : parsed;
@@ -122,13 +130,20 @@ export const getCallSummaryReport = async (
     userId: { in: targetUserIds },
   };
 
-  // Date Filter
-  const gteDate = parseDateFilter(filters.startDate, false);
-  const lteDate = parseDateFilter(filters.endDate, true);
-  if (gteDate || lteDate) {
+  // Date Filter (Workspace-timezone-aware inclusive start, exclusive next-day end)
+  const timeZone = await resolveWorkspaceTimezone(workspaceId);
+  const gteDate = parseDateFilter(filters.startDate, false, timeZone);
+  const ltDate = parseDateFilter(filters.endDate, true, timeZone);
+  if (gteDate || ltDate) {
     const dateFilter: any = {};
     if (gteDate) dateFilter.gte = gteDate;
-    if (lteDate) dateFilter.lte = lteDate;
+    if (ltDate) {
+      if (filters.endDate && /^\d{4}-\d{2}-\d{2}$/.test(String(filters.endDate).trim())) {
+        dateFilter.lt = ltDate;
+      } else {
+        dateFilter.lte = ltDate;
+      }
+    }
     sessionWhere.initiatedAt = dateFilter;
     outcomeWhere.submittedAt = dateFilter;
   }
@@ -388,12 +403,19 @@ export const getCallDetailedReport = async (
     outcomeWhere.userId = { in: allowedUserIds };
   }
 
-  const gteDate = parseDateFilter(filters.startDate, false);
-  const lteDate = parseDateFilter(filters.endDate, true);
-  if (gteDate || lteDate) {
+  const timeZone = await resolveWorkspaceTimezone(workspaceId);
+  const gteDate = parseDateFilter(filters.startDate, false, timeZone);
+  const ltDate = parseDateFilter(filters.endDate, true, timeZone);
+  if (gteDate || ltDate) {
     const dateFilter: any = {};
     if (gteDate) dateFilter.gte = gteDate;
-    if (lteDate) dateFilter.lte = lteDate;
+    if (ltDate) {
+      if (filters.endDate && /^\d{4}-\d{2}-\d{2}$/.test(String(filters.endDate).trim())) {
+        dateFilter.lt = ltDate;
+      } else {
+        dateFilter.lte = ltDate;
+      }
+    }
     outcomeWhere.submittedAt = dateFilter;
   }
 

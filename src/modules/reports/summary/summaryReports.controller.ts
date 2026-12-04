@@ -24,7 +24,8 @@ import {
   getFollowupsLatestNotesReport,
   getFollowupsPerformanceReport,
 } from './followupNotesReports.service';
-import { generateSummaryReportPdfReport } from './summaryExport.engine';
+import { generateSummaryReportPdfReport, generateEmployeeSummaryExportHtml } from './summaryExport.engine';
+import { getEmployeeActivitySummary } from './employeeSummary.service';
 import {
   buildAttendanceCsvHeaderLine,
   formatAttendanceCsvBatch,
@@ -43,68 +44,93 @@ const buildSummaryActor = (req: Request): SummaryActor => ({
 
 export const getOverviewCardController = async (req: Request, res: Response) => {
   try {
-    const filters = {
-      workspaceId: req.user?.workspaceId as string,
-      ...req.query,
-    };
-    const data = await getOverviewCard(filters);
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
+    const filters = { ...req.query, workspaceId };
+    const data = await getOverviewCard(filters, buildSummaryActor(req));
     res.json({ success: true, data });
   } catch (error: any) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
 export const getTimelineController = async (req: Request, res: Response) => {
   try {
-    const filters = { workspaceId: req.user?.workspaceId as string, ...req.query };
-    res.json({ success: true, ...(await getTimeline(filters)) });
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
+    const filters = { ...req.query, workspaceId };
+    res.json({ success: true, ...(await getTimeline(filters, buildSummaryActor(req))) });
   } catch (error: any) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
 export const getLeadsSummaryController = async (req: Request, res: Response) => {
   try {
-    const filters = { workspaceId: req.user?.workspaceId as string, ...req.query };
-    res.json({ success: true, ...(await getLeadsSummary(filters)) });
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
+    const filters = { ...req.query, workspaceId };
+    res.json({ success: true, ...(await getLeadsSummary(filters, buildSummaryActor(req))) });
   } catch (error: any) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
 export const getFollowupsSummaryController = async (req: Request, res: Response) => {
   try {
-    const filters = { workspaceId: req.user?.workspaceId as string, ...req.query };
-    res.json({ success: true, ...(await getFollowupsSummary(filters)) });
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
+    const filters = { ...req.query, workspaceId };
+    res.json({ success: true, ...(await getFollowupsSummary(filters, buildSummaryActor(req))) });
   } catch (error: any) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
 export const getExtensionsSummaryController = async (req: Request, res: Response) => {
   try {
-    const filters = { workspaceId: req.user?.workspaceId as string, ...req.query };
-    res.json({ success: true, ...(await getExtensionsSummary(filters)) });
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
+    const filters = { ...req.query, workspaceId };
+    res.json({ success: true, ...(await getExtensionsSummary(filters, buildSummaryActor(req))) });
   } catch (error: any) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
 export const getStageMovementsSummaryController = async (req: Request, res: Response) => {
   try {
-    const filters = { workspaceId: req.user?.workspaceId as string, ...req.query };
-    res.json({ success: true, ...(await getStageMovementsSummary(filters)) });
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
+    const filters = { ...req.query, workspaceId };
+    res.json({ success: true, ...(await getStageMovementsSummary(filters, buildSummaryActor(req))) });
   } catch (error: any) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
 export const getRevenueSummaryController = async (req: Request, res: Response) => {
   try {
-    const filters = { workspaceId: req.user?.workspaceId as string, ...req.query };
-    res.json({ success: true, ...(await getRevenueSummary(filters)) });
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
+    const filters = { ...req.query, workspaceId };
+    res.json({ success: true, ...(await getRevenueSummary(filters, buildSummaryActor(req))) });
   } catch (error: any) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
@@ -123,105 +149,248 @@ export const getAttendanceSummaryController = async (req: Request, res: Response
 
 export const getTargetsSummaryController = async (req: Request, res: Response) => {
   try {
-    const filters = { workspaceId: req.user?.workspaceId as string, ...req.query };
-    res.json({ success: true, ...(await getTargetsSummary(filters)) });
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
+    const filters = { ...req.query, workspaceId };
+    res.json({ success: true, ...(await getTargetsSummary(filters, buildSummaryActor(req))) });
   } catch (error: any) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
 export const getAuditSummaryController = async (req: Request, res: Response) => {
   try {
-    const filters = { workspaceId: req.user?.workspaceId as string, ...req.query };
-    res.json({ success: true, ...(await getAuditSummary(filters)) });
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
+    const filters = { ...req.query, workspaceId };
+    res.json({ success: true, ...(await getAuditSummary(filters, buildSummaryActor(req))) });
   } catch (error: any) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
 export const getLeadUpdatesController = async (req: Request, res: Response) => {
   try {
-    const filters = { workspaceId: req.user?.workspaceId as string, ...req.query };
-    res.json({ success: true, ...(await getLeadUpdates(filters)) });
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
+    const filters = { ...req.query, workspaceId };
+    res.json({ success: true, ...(await getLeadUpdates(filters, buildSummaryActor(req))) });
   } catch (error: any) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
 export const getApprovalsSummaryController = async (req: Request, res: Response) => {
   try {
-    const filters = { workspaceId: req.user?.workspaceId as string, ...req.query };
-    res.json({ success: true, ...(await getApprovalsSummary(filters)) });
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
+    const filters = { ...req.query, workspaceId };
+    res.json({ success: true, ...(await getApprovalsSummary(filters, buildSummaryActor(req))) });
   } catch (error: any) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
 export const getCompanySummaryController = async (req: Request, res: Response) => {
   try {
-    const filters = { workspaceId: req.user?.workspaceId as string, ...req.query };
-    res.json({ success: true, ...(await getCompanySummary(filters)) });
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
+    const filters = { ...req.query, workspaceId };
+    res.json({ success: true, ...(await getCompanySummary(filters, buildSummaryActor(req))) });
   } catch (error: any) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
 export const getFollowupsDetailReportController = async (req: Request, res: Response) => {
   try {
-    const filters = { workspaceId: req.user?.workspaceId as string, ...req.query };
-    res.json({ success: true, ...(await getFollowupsDetailReport(filters)) });
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
+    const filters = { ...req.query, workspaceId };
+    res.json({ success: true, ...(await getFollowupsDetailReport(filters, buildSummaryActor(req))) });
   } catch (error: any) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
 export const getFollowupsPerformanceReportController = async (req: Request, res: Response) => {
   try {
-    const filters = { workspaceId: req.user?.workspaceId as string, ...req.query };
-    const data = await getFollowupsPerformanceReport(filters);
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
+    const filters = { ...req.query, workspaceId };
+    const data = await getFollowupsPerformanceReport(filters, buildSummaryActor(req));
     res.json({ success: true, data });
   } catch (error: any) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
 export const getFollowupsLatestNotesReportController = async (req: Request, res: Response) => {
   try {
-    const filters = { workspaceId: req.user?.workspaceId as string, ...req.query };
-    const data = await getFollowupsLatestNotesReport(filters);
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
+    const filters = { ...req.query, workspaceId };
+    const data = await getFollowupsLatestNotesReport(filters, buildSummaryActor(req));
     res.json({ success: true, data });
   } catch (error: any) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error?.statusCode || 500).json({ success: false, message: error.message });
+  }
+};
+
+export const getEmployeeActivitySummaryController = async (req: Request, res: Response) => {
+  try {
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
+    const bodyFilters =
+      req.body && typeof req.body.filters === 'object' && req.body.filters !== null
+        ? req.body.filters
+        : {};
+    const mergedRaw = {
+      ...req.query,
+      ...(typeof req.body === 'object' && req.body !== null ? req.body : {}),
+      ...bodyFilters,
+    };
+    const {
+      workspaceId: _ignoredWorkspaceId,
+      filters: _ignoredNested,
+      ...cleanFilters
+    } = mergedRaw as Record<string, any>;
+
+    const data = await getEmployeeActivitySummary(
+      { ...cleanFilters, workspaceId },
+      buildSummaryActor(req),
+    );
+    return res.json({ success: true, data });
+  } catch (error: any) {
+    return res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
 export const exportSummaryReportController = async (req: Request, res: Response) => {
   try {
-    const rawFilters = { ...req.query, ...req.body };
-    const filters = { workspaceId: req.user?.workspaceId as string, ...rawFilters };
-    const summaryData = await getCompanySummary(filters);
-    const userStats = summaryData.userStats || [];
+    const workspaceId = req.user?.workspaceId as string;
+    if (!workspaceId) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Workspace missing' });
+    }
 
-    const totalRevenue = userStats.reduce((sum: number, u: any) => sum + (u.revenueGenerated || 0), 0);
-    const totalLeads = userStats.reduce((sum: number, u: any) => sum + (u.leadsCreated || 0), 0);
+    const bodyFilters =
+      req.body && typeof req.body.filters === 'object' && req.body.filters !== null
+        ? req.body.filters
+        : {};
+    const mergedRaw = {
+      ...req.query,
+      ...(typeof req.body === 'object' && req.body !== null ? req.body : {}),
+      ...bodyFilters,
+    };
+    const {
+      workspaceId: _ignoredWorkspaceId,
+      format: _ignoredFormat,
+      filters: _ignoredNested,
+      filterSummary,
+      page: _ignoredPage,
+      limit: _ignoredLimit,
+      ...cleanFilters
+    } = mergedRaw as Record<string, any>;
 
-    const pdfHtmlStr = generateSummaryReportPdfReport({
-      title: 'Company-Wide Activity & Performance Report',
-      workspaceName: (req.user as any)?.workspaceName || 'Seeakk Workspace',
-      generatedBy: req.user?.name || req.user?.email,
-      generatedAt: new Date().toLocaleString(),
-      periodText: `${filters.startDate ? new Date(filters.startDate as string).toLocaleDateString() : 'Start'} — ${filters.endDate ? new Date(filters.endDate as string).toLocaleDateString() : 'End'}`,
-      filtersText: `Users: ${filters.userId ? (Array.isArray(filters.userId) ? filters.userId.length + ' selected' : '1 selected') : 'All Users'}`,
-      totalRevenue,
-      totalLeads,
-      userStats,
+    if (typeof cleanFilters.userId === 'string' && cleanFilters.userId.includes(',')) {
+      cleanFilters.userId = cleanFilters.userId
+        .split(',')
+        .map((v: string) => v.trim())
+        .filter(Boolean);
+    }
+
+    const formatRaw = String(req.body?.format || req.query?.format || 'html').toLowerCase();
+    const mode = formatRaw === 'pdf' ? 'pdf' : 'interactive';
+    const actor = buildSummaryActor(req);
+
+    const summaryData = await getEmployeeActivitySummary(
+      { ...cleanFilters, workspaceId, includeFullTimeline: true },
+      actor,
+    );
+
+    const filterParts: string[] = [];
+    if (filterSummary?.usersLabel) {
+      filterParts.push(`Users: ${filterSummary.usersLabel}`);
+    } else if (summaryData.scope.userMode === 'all') {
+      filterParts.push(`Users: All Permitted Users (${summaryData.scope.selectedUserCount})`);
+    } else {
+      filterParts.push(
+        `Users: ${summaryData.employees.map((e) => e.name).join(', ') || `${summaryData.scope.selectedUserCount} selected`}`,
+      );
+    }
+    if (filterSummary?.officeLabel) filterParts.push(`Office: ${filterSummary.officeLabel}`);
+    if (filterSummary?.departmentLabel) filterParts.push(`Department: ${filterSummary.departmentLabel}`);
+    if (filterSummary?.roleLabel) filterParts.push(`Role: ${filterSummary.roleLabel}`);
+    if (filterSummary?.supervisorLabel) filterParts.push(`Supervisor: ${filterSummary.supervisorLabel}`);
+    const filtersText = filterParts.join(' | ');
+
+    let workspaceName = (req.user as any)?.workspace?.companyName || (req.user as any)?.workspaceName || '';
+    if (!workspaceName) {
+      const ws = await prisma.workspace.findUnique({
+        where: { id: workspaceId },
+        select: { companyName: true },
+      });
+      workspaceName = ws?.companyName || 'Seeakk Workspace';
+    }
+
+    const generatedBy = req.user?.name || req.user?.email || 'System User';
+    const generatedAt = new Date().toLocaleString();
+
+    const html = generateEmployeeSummaryExportHtml(summaryData, {
+      mode,
+      title: 'Employee Activity & Performance Summary Report',
+      workspaceName,
+      generatedBy,
+      generatedAt,
+      filtersText,
     });
 
-    res.setHeader('Content-Type', 'text/html');
-    res.setHeader('Content-Disposition', `attachment; filename="Seeakk_Summary_Report_${Date.now()}.html"`);
-    return res.status(200).send(pdfHtmlStr);
+    void auditService
+      .log({
+        userId: req.user!.id,
+        workspaceId,
+        action: 'SUMMARY_REPORT_EXPORTED',
+        entityType: 'SummaryReport',
+        entityId: workspaceId,
+        details: {
+          format: mode,
+          startDate: summaryData.period.startDate,
+          endDate: summaryData.period.endDate,
+          selectedUserCount: summaryData.scope.selectedUserCount,
+          timelineTotal: summaryData.timeline.total,
+        },
+        ipAddress: req.ip,
+        userAgent: req.headers['user-agent'],
+      })
+      .catch(() => {});
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (mode === 'pdf') {
+      res.setHeader('Content-Disposition', `inline; filename="Seeakk_Summary_Report_Print_${Date.now()}.html"`);
+    } else {
+      res.setHeader('Content-Disposition', `attachment; filename="Seeakk_Summary_Report_Interactive_${Date.now()}.html"`);
+    }
+    return res.status(200).send(html);
   } catch (error: any) {
-    res.status(500).json({ success: false, message: error.message });
+    return res.status(error?.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 
